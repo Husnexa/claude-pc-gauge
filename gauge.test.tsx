@@ -337,7 +337,7 @@ test('a look can be saved and restored, and the way back to the start always wor
   }
   await ui.unmount()
 })
-test('the smooth drawn bar is an option: off by default, a drawn Svg bar once on', async ($, on) => {
+test('the smooth drawn bar is part of the first look (Card) and can be turned off', async ($, on) => {
   stand($ as never, on as never)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   type Mounted = {
@@ -351,12 +351,16 @@ test('the smooth drawn bar is an option: off by default, a drawn Svg bar once on
     await ui.unmount()
     return one !== undefined
   }
-  expect(await hasBar()).toBe(false)
+  expect(await hasBar()).toBe(true)
   expect(JSON.stringify(await $.command.run({ command: 'gauge', args: 'barsmooth wide' } as never))).toContain('Use:')
+  expect(JSON.stringify(await $.command.run({ command: 'gauge', args: 'layout rows' } as never))).toContain('rows')
+  expect(JSON.stringify(await $.command.run({ command: 'gauge', args: 'barsmooth off' } as never))).toContain('off')
+  expect(await hasBar()).toBe(false)
   expect(JSON.stringify(await $.command.run({ command: 'gauge', args: 'barsmooth medium' } as never))).toContain('medium')
   expect(await hasBar()).toBe(true)
+  expect(JSON.stringify(await $.command.run({ command: 'gauge', args: 'barsmooth off' } as never))).toContain('off')
   expect(JSON.stringify(await $.command.run({ command: 'gauge', args: 'preset default' } as never))).toContain('first look')
-  expect(await hasBar()).toBe(false)
+  expect(await hasBar()).toBe(true)
 })
 test('the card layout is a switch: every row is drawn, bars are drawn, and it can be left again', async ($, on) => {
   stand($ as never, on as never)
@@ -405,17 +409,20 @@ test('Card is its own look: switching Card, First look and back leaves each one 
     await ui.unmount()
     return found
   }
-  expect(await run('preset default')).toContain('first look')
-  expect(await seen('gauge-card')).toBe(false)
-  expect(await seen('gauge-rows')).toBe(true)
-
-  expect(await run('preset card')).toContain('Preset card')
+  // A new install starts as the Card dashboard.
   expect(await seen('gauge-card')).toBe(true)
+  expect(await seen('gauge-rows')).toBe(false)
 
-  expect(await run('preset default')).toContain('first look')
+  expect(await run('layout rows')).toContain('rows')
   expect(await seen('gauge-card')).toBe(false)
   expect(await seen('gauge-rows')).toBe(true)
 
+  // First look (as built) brings the Card dashboard back.
+  expect(await run('preset default')).toContain('first look')
+  expect(await seen('gauge-card')).toBe(true)
+  expect(await seen('gauge-rows')).toBe(false)
+
+  expect(await run('layout rows')).toContain('rows')
   expect(await run('preset card')).toContain('Preset card')
   expect(await seen('gauge-card')).toBe(true)
   expect(await run('undo')).toContain('Undone')
@@ -717,4 +724,17 @@ test('an alert beeps the number of times set for its step, and the pop-up and be
   expect(await run('alert cpu try 60')).toContain('no beep, no pop-up')
   expect(beeps()).toEqual([])
   expect(spy.toasts).toEqual([])
+})
+
+test('a saved look is never changed by the new default: someone who saved the rows look keeps it', async ($, on) => {
+  stand($ as never, on as never, { keepStore: true })
+  memory.set('prefs', { layout: 'rows', version: 9, features: {} })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = (await $.ui.mount({ ...(ABOVE as object), surface: 'desktop' } as never)) as never as {
+    find: (q: object) => Promise<unknown>
+    unmount: () => Promise<void>
+  }
+  expect(await ui.find({ type: 'Box', key: 'gauge-card' })).toBeUndefined()
+  expect(await ui.find({ type: 'Box', key: 'gauge-rows' })).toBeDefined()
+  await ui.unmount()
 })

@@ -328,6 +328,30 @@ const PRESETS: Record<string, { hidden: string[]; features: 'default' | 'all' }>
 const defaultFeatures = (): Record<string, boolean> =>
   Object.fromEntries(FEATURES.map(one => [one[0], one[3]]))
 
+// The first look, as built: the Card dashboard with every row on.
+const CARD_FEATURES: Record<string, boolean> = {
+  hdr_folder: true,
+  hdr_git: true,
+  btn_details: true,
+  btn_copy: true,
+  btn_stop: true,
+  session_time: true,
+  prompts_count: true,
+  hdr_cost: true,
+  cpu_load: true,
+  ram_bar: true,
+  ram_text: true,
+  gpu_load: true,
+  gpu_temp: true,
+  gpu_mem: true,
+  disk_space: true,
+  work_toptools: true,
+  work_failed: true,
+  work_recent: true,
+  ctx_break: true,
+}
+const firstLookFeatures = (): Record<string, boolean> => ({ ...defaultFeatures(), ...CARD_FEATURES })
+
 const DEFAULT_PREFS: Prefs = {
   isCompact: false,
   size: 'footnote',
@@ -335,7 +359,7 @@ const DEFAULT_PREFS: Prefs = {
   resets: 'countdown',
   path: 'short',
   units: 'bits',
-  layout: 'rows',
+  layout: 'card',
   icons: true,
   iconSet: 'emoji',
   where: { above: true, panel: false, status: false },
@@ -349,7 +373,7 @@ const DEFAULT_PREFS: Prefs = {
   btnBold: true,
   pcLayout: { left: ['cpu', 'ram', 'disk'], right: ['gpu', 'gpu_temp', 'gpu_mem'] },
   alerts: defaultAlerts(),
-  barSmooth: 'off',
+  barSmooth: 'medium',
   colorPc: true,
   colorClaude: true,
   chipColor: 'ok',
@@ -377,7 +401,7 @@ const DEFAULT_PREFS: Prefs = {
   apps: 3,
   hidden: [],
   order: [...ROWS],
-  features: defaultFeatures(),
+  features: firstLookFeatures(),
 }
 
 const EMPTY_TURN: TurnInfo = {
@@ -708,7 +732,9 @@ const cleanPrefs = (value: unknown): Prefs => {
   }
   const order = strings(given.order).filter(id => ROWS.some(row => row === id))
   const isBefore8 = (num(given.version) ?? 0) < 8
-  const features = defaultFeatures()
+  // Nothing saved yet (a new install): the first look, the Card dashboard. A saved look is never changed.
+  const isFresh = given.layout === undefined
+  const features = isFresh ? firstLookFeatures() : defaultFeatures()
   const stored = obj(given.features)
   for (const key of FEATURE_KEYS) {
     if (typeof stored[key] === 'boolean') features[key] = stored[key] as boolean
@@ -739,7 +765,7 @@ const cleanPrefs = (value: unknown): Prefs => {
     layout:
       given.layout === 'bars' || given.layout === 'lines' || given.layout === 'classic' || given.layout === 'original' || given.layout === 'card'
         ? given.layout
-        : 'rows',
+        : isFresh ? 'card' : 'rows',
     icons: given.icons !== false,
     iconSet: given.iconSet === 'glyphs' ? 'glyphs' : 'emoji',
     where: {
@@ -756,7 +782,7 @@ const cleanPrefs = (value: unknown): Prefs => {
     btnBold: given.btnBold !== false,
     pcLayout: cleanPcLayout(given.pcLayout),
     alerts: cleanAlerts(given.alerts, inRange(given.beepFrom, 30, 95, 50), inRange(given.beepStep, 1, 20, 5)),
-    barSmooth: given.barSmooth === 'slim' || given.barSmooth === 'medium' || given.barSmooth === 'thick' ? given.barSmooth : 'off',
+    barSmooth: given.barSmooth === 'slim' || given.barSmooth === 'medium' || given.barSmooth === 'thick' ? given.barSmooth : isFresh ? 'medium' : 'off',
     colorPc: given.colorPc !== false,
     colorClaude: given.colorClaude !== false,
     chipColor: given.chipColor === 'ok' ? 'ok' : hex(given.chipColor, 'ok'),
@@ -2124,28 +2150,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
       }
       if (first === 'card') {
         // The card: every row on, drawn bars, one rounded box.
-        const features = {
-          ...prefs.features,
-          hdr_folder: true,
-          hdr_git: true,
-          btn_details: true,
-          btn_copy: true,
-          btn_stop: true,
-          session_time: true,
-          prompts_count: true,
-          hdr_cost: true,
-          cpu_load: true,
-          ram_bar: true,
-          ram_text: true,
-          gpu_load: true,
-          gpu_temp: true,
-          gpu_mem: true,
-          disk_space: true,
-          work_toptools: true,
-          work_failed: true,
-          work_recent: true,
-          ctx_break: true,
-        }
+        const features = { ...prefs.features, ...CARD_FEATURES }
         return done(
           { ...prefs, layout: 'card', barSmooth: prefs.barSmooth === 'off' ? 'medium' : prefs.barSmooth, isCompact: false, hidden: [], features },
           'Preset card: the whole dashboard in one rounded box. Every row is still a switch; Undo brings your old look back.',
@@ -2155,7 +2160,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
         return done(
           {
             ...prefs,
-            layout: 'rows',
+            layout: 'card',
             isCompact: false,
             icons: true,
             iconSet: 'emoji',
@@ -2165,7 +2170,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
             barBold: false,
             barThick: 'normal',
             surface: 'system',
-            barSmooth: 'off',
+            barSmooth: 'medium',
             colorPc: true,
             colorClaude: true,
             chipColor: 'ok',
@@ -2173,9 +2178,11 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
             size: 'footnote',
             path: 'short',
             hidden: [],
-            features: defaultFeatures(),
+            order: [...ROWS],
+            pcLayout: DEFAULT_PREFS.pcLayout,
+            features: firstLookFeatures(),
           },
-          'Preset default: the first look, as it was built. Undo brings your settings back.',
+          'Preset default: the first look, as it was built (the Card dashboard). Undo brings your settings back.',
         )
       }
       if (first === 'clear') {

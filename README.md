@@ -28,7 +28,7 @@ Answer `y` to add the marketplace, then pick a scope.
 Open the settings with `/gauge settings`, or press the gear on the strip. No typing is needed: everything is a button.
 
 - **Where it sits:** above or below the message box (`Move down` / `Move up`). Below, there is room for one line, so `Expand` opens the full strip in a panel.
-- **Card:** one click (Card (full dashboard) in the quick looks, or `/gauge preset card`) puts the whole dashboard in one rounded box: drawn bars in even columns, 5-hour and weekly side by side, last turn, a context breakdown, recent turns, most-used tools, today, and the PC bars (CPU, RAM and disks on the left; GPU, GPU TEMP and GPU MEM on the right). Every row is still its own switch, and Undo brings your old look back.
+- **Card (the default look):** a new install starts as the full dashboard, and the quick look "First look (as built)" brings it back (or `/gauge preset card`). It puts the whole dashboard in one rounded box: drawn bars in even columns, 5-hour and weekly side by side, last turn, a context breakdown, recent turns, most-used tools, today, and the PC bars (CPU, RAM and disks on the left; GPU, GPU TEMP and GPU MEM on the right). Every row is still its own switch, and Undo brings your old look back.
 - **Background:** Light, System (follows the app), Dark, or Paper, Midnight, Forest, Sunset, Plum. The text and the header buttons take the colors of the background (`/gauge surface dark`). Under the message box the one-line hint keeps the app's own look.
 - **Order:** every row can be turned on or off and moved up or down. On the Card, each PC bar can be moved up or down and to the left or right column (`/gauge pcbar gpu left`, `/gauge move today up`), all from Settings too.
 - **Buttons:** Compact, Move down, Undo/Redo, Details, Copy path and Stop each have their own switch. The gear is always there. On the Card, Stop is a bold text in the Working row.
@@ -55,3 +55,7 @@ MIT, see [LICENSE](LICENSE).
 ## Alerts (pop-up and beeps)
 
 CPU, GPU, GPU TEMP, GPU MEM, RAM and DISK each have their own alert. For each one you can switch the watch, the pop-up and the beeps on or off, and set your own steps: when it reaches 50 beep once, at 55 twice, at 60 three times, up to 100 (0 beeps = pop-up only; up to 12 steps, 1 to 5 beeps each). Use the Alerts section in Settings or the command: `/gauge alert cpu steps 50:1 55:2 60:3`, `/gauge alert temp beep off`, `/gauge alert popup off` (all items). To hear your steps without waiting: `/gauge alert cpu try 57`.
+
+## Updates
+
+Update by hand with `/plugin marketplace update husnexa-pc-gauge`, then restart. To get updates by themselves, open `/plugin`, go to Marketplaces, pick husnexa-pc-gauge and turn on auto-update (it is off by default for marketplaces that are not Anthropic's). A saved look is never changed by an update.
