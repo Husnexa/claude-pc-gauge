@@ -5,7 +5,7 @@ export type Prefs = {
   resets: 'countdown' | 'exact'
   path: 'full' | 'short'
   units: 'bytes' | 'bits'
-  layout: 'rows' | 'classic' | 'original' | 'lines' | 'bars'
+  layout: 'rows' | 'classic' | 'original' | 'lines' | 'bars' | 'card'
   icons: boolean
   iconSet: 'emoji' | 'glyphs'
   where: { above: boolean; panel: boolean; status: boolean }
@@ -15,6 +15,10 @@ export type Prefs = {
   place: 'above' | 'below'
   barBold: boolean
   barThick: 'normal' | 'thick' | 'heavy'
+  surface: string
+  alerts: Record<string, { on: boolean; popup: boolean; beep: boolean; steps: Array<{ at: number; beeps: number }> }>
+  btnBold: boolean
+  pcLayout: { left: string[]; right: string[] }
   barSmooth: 'off' | 'slim' | 'medium' | 'thick'
   colorPc: boolean
   colorClaude: boolean

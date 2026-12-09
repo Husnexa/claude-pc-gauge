@@ -31,6 +31,9 @@ const FEATURES = [
   ['hdr_folder', 'Header', 'Folder name', true],
   ['hdr_git', 'Header', 'Git branch name', true],
   ['btn_details', 'Header', 'Details button', true],
+  ['btn_compact', 'Buttons', 'Compact / Expand button', true],
+  ['btn_move', 'Buttons', 'Move down / Move up button', true],
+  ['btn_undo', 'Buttons', 'Undo and Redo buttons', true],
   ['work_tool', 'Work', 'Working: name of the tool in use', true],
   ['work_count', 'Work', 'Working: how many tools used this turn', true],
   ['hdr_changed', 'Header', 'Git: files changed', true],
@@ -61,6 +64,7 @@ const FEATURES = [
   ['prompts_count', 'Header', 'Prompts sent', false],
   ['hdr_lines', 'Header', 'Git: changed lines (+added -removed)', false],
   ['ctx_tokens', 'Usage', 'Context: token count', true],
+  ['ctx_break', 'Usage', 'Context breakdown: Messages, MCP tools, System prompt, Skills (Card look)', false],
   ['reset_times', 'Usage', 'Limits: reset times', true],
   ['last_len', 'Last turn', 'Last turn: length', true],
   ['last_model', 'Last turn', 'Last turn: model', true],
@@ -127,6 +131,179 @@ const FEATURE_KEYS: string[] = FEATURES.map(one => one[0])
 const NEEDS_ADMIN =
   'CPU temperature, per-core temperature, disk temperature, VID, package power and per-app data use need a driver and Administrator rights, so this mod does not show them.'
 
+// Backgrounds for the strip. "system" leaves the app's own colors alone; the others
+// paint a box with text colors that read well on it, whatever the app's theme is.
+const SURFACES: Record<string, { label: string; bg: string; fg: string; dim: string; border: string; btn: string }> = {
+  light: { label: 'Light', bg: '#f3f4f6', fg: '#111827', dim: '#6b7280', border: '#d1d5db', btn: '#e5e7eb' },
+  paper: { label: 'Paper', bg: '#faf5e9', fg: '#3b2f1e', dim: '#8a7a5c', border: '#e0d4b8', btn: '#efe6cf' },
+  dark: { label: 'Dark', bg: '#1b1c1f', fg: '#e5e7eb', dim: '#9ca3af', border: '#3a3d44', btn: '#2e3036' },
+  midnight: { label: 'Midnight', bg: '#0f172a', fg: '#e2e8f0', dim: '#94a3b8', border: '#1e3a8a', btn: '#1e293b' },
+  forest: { label: 'Forest', bg: '#0f1f17', fg: '#dcfce7', dim: '#86b79a', border: '#166534', btn: '#183326' },
+  sunset: { label: 'Sunset', bg: '#2a1a14', fg: '#fde68a', dim: '#d6a77a', border: '#9a3412', btn: '#3d2519' },
+  plum: { label: 'Plum', bg: '#2a1020', fg: '#fce7f3', dim: '#d9a3c0', border: '#9d174d', btn: '#3d1a30' },
+}
+const SURFACE_ORDER = ['system', ...Object.keys(SURFACES)]
+
+type SurfaceColors = { bg: string; fg: string; dim: string; border: string; btn: string }
+
+// Gives every piece of text without a color of its own the surface's text color
+// (and its dim one for dim text), so nothing is dark on dark or light on light.
+const restyle = (node: unknown, scheme: SurfaceColors, bold: boolean): unknown => {
+  if (Array.isArray(node)) return node.map(one => restyle(one, scheme, bold))
+  if (node === null || typeof node !== 'object') return node
+  const el = node as { type?: string; props?: Record<string, string | number | boolean>; children?: unknown[] }
+  if (el.type === 'Svg' || el.type === 'Image') return node
+  if (el.type === 'Button') {
+    const label = el.props?.label
+    if (typeof label !== 'string' || (el.children?.length ?? 0) > 0) return node
+    return {
+      ...el,
+      props: { ...el.props, plain: true },
+      children: [
+        {
+          type: 'Box',
+          props: { paddingX: label.trim() === '⚙' ? 2 : 1, backgroundColor: scheme.btn, borderStyle: 'round', borderColor: scheme.border },
+          children: [{ type: 'Text', props: { color: scheme.fg, ...(bold ? { weight: 'bold' } : {}), ...(label.trim() === '⚙' ? { size: 'body' } : {}) }, children: [label] }],
+        },
+      ],
+    }
+  }
+  const next: { type?: string; props?: Record<string, string | number | boolean>; children?: unknown[] } = { ...el }
+  if (el.type === 'Text') {
+    const props = { ...(el.props ?? {}) }
+    if (props.color === undefined) {
+      props.color = props.dimColor === true ? scheme.dim : scheme.fg
+      delete props.dimColor
+    }
+    next.props = props
+  }
+  if (Array.isArray(el.children)) next.children = el.children.map(one => restyle(one, scheme, bold))
+  return next
+}
+
+// Alerts: for each item (CPU, GPU, GPU temperature, GPU memory, RAM, disk) a list of steps,
+// "when it reaches this value, beep this many times". Each item can also be switched off,
+// and its pop-up and its beeps can be switched off one by one.
+const ALERT_METRICS: Array<{ id: string; label: string; unit: string }> = [
+  { id: 'gpu_temp', label: 'GPU TEMP', unit: '°C' },
+  { id: 'cpu', label: 'CPU', unit: '%' },
+  { id: 'gpu', label: 'GPU', unit: '%' },
+  { id: 'gpu_mem', label: 'GPU MEM', unit: '%' },
+  { id: 'ram', label: 'RAM', unit: '%' },
+  { id: 'disk', label: 'DISK', unit: '%' },
+]
+type AlertStep = { at: number; beeps: number }
+type AlertRule = { on: boolean; popup: boolean; beep: boolean; steps: AlertStep[] }
+const MAX_ALERT_STEPS = 12
+const MAX_BEEPS = 5
+
+// The old "first beep at / beep every" pair as steps: one beep first, then two at each further step.
+function legacySteps(from: number, step: number): AlertStep[] {
+  const out: AlertStep[] = []
+  for (let i = 0; i < MAX_ALERT_STEPS; i += 1) {
+    const at = from + i * step
+    if (at > 120) break
+    out.push({ at, beeps: i === 0 ? 1 : 2 })
+  }
+  return out
+}
+
+function cleanSteps(value: unknown): AlertStep[] {
+  const seen = new Set<number>()
+  const out: AlertStep[] = []
+  for (const one of Array.isArray(value) ? value : []) {
+    const item = one !== null && typeof one === 'object' ? (one as Record<string, unknown>) : {}
+    const at = typeof item.at === 'number' && Number.isFinite(item.at) ? Math.round(item.at) : NaN
+    const beeps = typeof item.beeps === 'number' && Number.isFinite(item.beeps) ? Math.round(item.beeps) : NaN
+    if (!(at >= 1 && at <= 120) || !(beeps >= 0 && beeps <= MAX_BEEPS) || seen.has(at)) continue
+    seen.add(at)
+    out.push({ at, beeps })
+  }
+  return out.sort((a, b) => a.at - b.at).slice(0, MAX_ALERT_STEPS)
+}
+
+function defaultAlerts(from = 50, step = 5): Record<string, AlertRule> {
+  const rules: Record<string, AlertRule> = {}
+  for (const metric of ALERT_METRICS) {
+    rules[metric.id] = {
+      on: metric.id === 'gpu_temp',
+      popup: true,
+      beep: true,
+      steps: metric.id === 'gpu_temp' ? legacySteps(from, step) : [{ at: 70, beeps: 1 }, { at: 85, beeps: 2 }, { at: 95, beeps: 3 }],
+    }
+  }
+  return rules
+}
+
+function cleanAlerts(value: unknown, from: number, step: number): Record<string, AlertRule> {
+  const given = value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+  const rules = defaultAlerts(from, step)
+  for (const metric of ALERT_METRICS) {
+    const one = given[metric.id] !== null && typeof given[metric.id] === 'object' ? (given[metric.id] as Record<string, unknown>) : undefined
+    if (one === undefined) continue
+    const steps = cleanSteps(one.steps)
+    const base = rules[metric.id]!
+    rules[metric.id] = {
+      on: typeof one.on === 'boolean' ? one.on : base.on,
+      popup: one.popup !== false,
+      beep: one.beep !== false,
+      steps: steps.length > 0 ? steps : base.steps,
+    }
+  }
+  return rules
+}
+
+const ALERT_ALIASES: Record<string, string> = {
+  temp: 'gpu_temp', gputemp: 'gpu_temp', 'gpu-temp': 'gpu_temp',
+  mem: 'gpu_mem', gpumem: 'gpu_mem', 'gpu-mem': 'gpu_mem', vram: 'gpu_mem',
+  memory: 'ram',
+}
+
+function alertId(word: string): string | undefined {
+  const key = word.toLowerCase()
+  const id = ALERT_ALIASES[key] ?? key.replace('-', '_')
+  return ALERT_METRICS.some(one => one.id === id) ? id : undefined
+}
+
+function describeAlert(prefs: Prefs, id: string): string {
+  const metric = ALERT_METRICS.find(one => one.id === id)
+  const rule = prefs.alerts[id]
+  if (metric === undefined || rule === undefined) return ''
+  const steps = rule.steps.map(one => `${one.at}${metric.unit} = ${one.beeps} beep${one.beeps === 1 ? '' : 's'}`).join(', ')
+  return `${metric.label}: ${rule.on ? 'watched' : 'off'} · pop-up ${rule.popup ? 'on' : 'off'} · beep ${rule.beep ? 'on' : 'off'} · ${steps}`
+}
+
+// Changes one item's rule; the steps stay sorted, unique and within the limits.
+async function editAlert($: EngineInterface, id: string, change: (rule: AlertRule) => AlertRule) {
+  const prefs = await read($, prefsAtom)
+  const rule = prefs.alerts[id]
+  if (rule === undefined) return
+  const next = change({ ...rule, steps: rule.steps.map(one => ({ ...one })) })
+  const steps = cleanSteps(next.steps)
+  await save($, { ...prefs, alerts: { ...prefs.alerts, [id]: { ...next, steps: steps.length > 0 ? steps : rule.steps } } })
+}
+
+// Bold button text on the app's own look: each button becomes a plain one that holds its label
+// in bold, in a thin rounded box above the prompt (no box in the one-line hint under it).
+const boldButtons = (node: unknown, isBoxed: boolean): unknown => {
+  if (Array.isArray(node)) return node.map(one => boldButtons(one, isBoxed))
+  if (node === null || typeof node !== 'object') return node
+  const el = node as { type?: string; props?: Record<string, string | number | boolean>; children?: unknown[] }
+  if (el.type === 'Svg' || el.type === 'Image') return node
+  if (el.type === 'Button') {
+    const label = el.props?.label
+    if (typeof label !== 'string' || (el.children?.length ?? 0) > 0 || el.props?.plain === true) return node
+    const isGear = label.trim() === '⚙'
+    const text = { type: 'Text', props: isGear ? { weight: 'bold', size: 'body' } : { weight: 'bold' }, children: [label] }
+    return {
+      ...el,
+      props: { ...el.props, plain: true },
+      children: [isBoxed ? { type: 'Box', props: { paddingX: isGear ? 2 : 1, borderStyle: 'round', borderDimColor: true }, children: [text] } : text],
+    }
+  }
+  return Array.isArray(el.children) ? { ...el, children: el.children.map(one => boldButtons(one, isBoxed)) } : node
+}
+
 const THEMES: Record<string, { ok: string; warn: string; high: string }> = {
   blue: { ok: '#3b82f6', warn: '#f59e0b', high: '#ef4444' },
   ocean: { ok: '#14b8a6', warn: '#f59e0b', high: '#ef4444' },
@@ -168,6 +345,10 @@ const DEFAULT_PREFS: Prefs = {
   place: 'above',
   barBold: false,
   barThick: 'normal',
+  surface: 'system',
+  btnBold: true,
+  pcLayout: { left: ['cpu', 'ram', 'disk'], right: ['gpu', 'gpu_temp', 'gpu_mem'] },
+  alerts: defaultAlerts(),
   barSmooth: 'off',
   colorPc: true,
   colorClaude: true,
@@ -423,11 +604,11 @@ const BAR_STYLES: Record<string, [string, string]> = {
 const ICONS: Record<string, Record<string, string>> = {
   emoji: {
     folder: '🗂️', branch: '🔀', Context: '💭', '5-hour': '⏱️', Weekly: '🗓️',
-    work: '🚀', last: '✅', today: '📊', agent: '⏳', pc: '💻', apps: '🔝', CPU: '🧠', GPU: '🎮', RAM: '🧩', cost: '💲',
+    work: '🚀', last: '✅', today: '📊', agent: '⏳', pc: '💻', apps: '🔝', CPU: '🧠', GPU: '🎮', RAM: '🧩', Disk: '💽', recent: '🕘', tools: '🔧', cost: '💲',
   },
   glyphs: {
     folder: '▣', branch: '⎇', Context: '◍', '5-hour': '◔', Weekly: '◫',
-    work: '⚡', last: '✓', today: '≡', agent: '◷', pc: '▭', apps: '↗', CPU: '▦', GPU: '◈', RAM: '▤', cost: '$',
+    work: '⚡', last: '✓', today: '≡', agent: '◷', pc: '▭', apps: '↗', CPU: '▦', GPU: '◈', RAM: '▤', Disk: '◉', recent: '↺', tools: '⚒', cost: '$',
   },
 }
 
@@ -475,6 +656,48 @@ const pcLevel = (prefs: Prefs, percent: number): 'ok' | 'warn' | 'high' =>
 const claudeLevel = (prefs: Prefs, percent: number): 'ok' | 'warn' | 'high' =>
   prefs.colorClaude ? level(prefs, percent) : 'ok'
 
+// The PC bars of the Card: which column each is in, and in what order. Every bar is in exactly one column.
+const PC_BARS = ['cpu', 'ram', 'disk', 'gpu', 'gpu_temp', 'gpu_mem']
+const PC_BAR_NAMES: Record<string, string> = { cpu: 'CPU', ram: 'RAM', disk: 'DISK', gpu: 'GPU', gpu_temp: 'GPU TEMP', gpu_mem: 'GPU MEM' }
+const DEFAULT_PC_LAYOUT = { left: ['cpu', 'ram', 'disk'], right: ['gpu', 'gpu_temp', 'gpu_mem'] }
+
+const cleanPcLayout = (value: unknown): { left: string[]; right: string[] } => {
+  const given = value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+  const seen = new Set<string>()
+  const take = (list: unknown): string[] => {
+    const out: string[] = []
+    for (const id of Array.isArray(list) ? list : []) {
+      if (typeof id === 'string' && PC_BARS.includes(id) && !seen.has(id)) {
+        seen.add(id)
+        out.push(id)
+      }
+    }
+    return out
+  }
+  const left = take(given.left)
+  const right = take(given.right)
+  for (const id of PC_BARS) {
+    if (!seen.has(id)) (DEFAULT_PC_LAYOUT.left.includes(id) ? left : right).push(id)
+  }
+  return { left, right }
+}
+
+const movePcBar = (layout: { left: string[]; right: string[] }, id: string, how: 'up' | 'down' | 'left' | 'right') => {
+  const inLeft = layout.left.includes(id)
+  const column = inLeft ? layout.left : layout.right
+  if (how === 'up' || how === 'down') {
+    const to = column.indexOf(id) + (how === 'up' ? -1 : 1)
+    if (to < 0 || to >= column.length) return layout
+    const next = column.filter(one => one !== id)
+    next.splice(to, 0, id)
+    return inLeft ? { left: next, right: layout.right } : { left: layout.left, right: next }
+  }
+  if ((how === 'left') === inLeft) return layout
+  const left = layout.left.filter(one => one !== id)
+  const right = layout.right.filter(one => one !== id)
+  return how === 'left' ? { left: [...left, id], right } : { left, right: [...right, id] }
+}
+
 const cleanPrefs = (value: unknown): Prefs => {
   const given = obj(value)
   const strings = (one: unknown): string[] =>
@@ -514,7 +737,7 @@ const cleanPrefs = (value: unknown): Prefs => {
     path: given.path === 'full' ? 'full' : 'short',
     units: isBefore8 ? 'bits' : given.units === 'bytes' ? 'bytes' : 'bits',
     layout:
-      given.layout === 'bars' || given.layout === 'lines' || given.layout === 'classic' || given.layout === 'original'
+      given.layout === 'bars' || given.layout === 'lines' || given.layout === 'classic' || given.layout === 'original' || given.layout === 'card'
         ? given.layout
         : 'rows',
     icons: given.icons !== false,
@@ -529,6 +752,10 @@ const cleanPrefs = (value: unknown): Prefs => {
     place: given.place === 'below' ? 'below' : 'above',
     barBold: given.barBold === true,
     barThick: given.barThick === 'thick' || given.barThick === 'heavy' ? given.barThick : 'normal',
+    surface: given.surface === 'system' || has(SURFACES, given.surface) ? (given.surface as string) : 'system',
+    btnBold: given.btnBold !== false,
+    pcLayout: cleanPcLayout(given.pcLayout),
+    alerts: cleanAlerts(given.alerts, inRange(given.beepFrom, 30, 95, 50), inRange(given.beepStep, 1, 20, 5)),
     barSmooth: given.barSmooth === 'slim' || given.barSmooth === 'medium' || given.barSmooth === 'thick' ? given.barSmooth : 'off',
     colorPc: given.colorPc !== false,
     colorClaude: given.colorClaude !== false,
@@ -1055,7 +1282,7 @@ $p=New-Object Media.SoundPlayer $ms;$p.PlaySync()`
 
 async function beep($: EngineInterface, times: number) {
   await $.process
-    .run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', beepScript(Math.min(2, times))], {
+    .run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', beepScript(Math.min(MAX_BEEPS, Math.max(1, times)))], {
       timeoutMs: 8_000,
     })
     .catch(() => undefined)
@@ -1081,31 +1308,95 @@ function cancelOverheat(): boolean {
   return wasActive
 }
 
+// What the alerts watch right now: CPU, GPU, GPU temperature, GPU memory, RAM and each disk.
+function alertReadings(now: number): Array<{ metric: string; name: string; value: number; unit: string }> {
+  const out: Array<{ metric: string; name: string; value: number; unit: string }> = []
+  const pc = compose(now)
+  if (pc === null) return out
+  if (pc.cpuLoad !== undefined) out.push({ metric: 'cpu', name: 'CPU', value: pc.cpuLoad, unit: '%' })
+  if (pc.ramUsedGb !== undefined && pc.ramTotalGb !== undefined && pc.ramTotalGb > 0) {
+    out.push({ metric: 'ram', name: 'RAM', value: (pc.ramUsedGb / pc.ramTotalGb) * 100, unit: '%' })
+  }
+  for (const disk of pc.disks) {
+    if (disk.totalGb > 0) {
+      out.push({ metric: 'disk', name: `DISK ${disk.name}`, value: ((disk.totalGb - disk.freeGb) / disk.totalGb) * 100, unit: '%' })
+    }
+  }
+  for (const gpu of pc.gpus) {
+    const tag = pc.gpus.length > 1 ? `GPU ${gpu.index}` : 'GPU'
+    out.push({ metric: 'gpu', name: tag, value: gpu.load, unit: '%' })
+    if (gpu.tempC !== undefined) out.push({ metric: 'gpu_temp', name: tag, value: gpu.tempC, unit: '°C' })
+    if (gpu.memUsedMb !== undefined && gpu.memTotalMb !== undefined && gpu.memTotalMb > 0) {
+      out.push({ metric: 'gpu_mem', name: `${tag} MEM`, value: (gpu.memUsedMb / gpu.memTotalMb) * 100, unit: '%' })
+    }
+  }
+  return out
+}
+
+// What a step does right now: the beeps and the pop-up, each only if switched on for the item and overall.
+function alertPlan(prefs: Prefs, rule: AlertRule, step: AlertStep | undefined): { isBeep: boolean; isPopup: boolean } {
+  return {
+    isBeep: step !== undefined && prefs.features.temp_beep === true && rule.beep && step.beeps > 0,
+    isPopup: prefs.features.temp_alert === true && rule.popup,
+  }
+}
+
+function announceAlert(
+  $: EngineInterface,
+  name: string,
+  value: number,
+  unit: string,
+  step: AlertStep | undefined,
+  plan: { isBeep: boolean; isPopup: boolean },
+) {
+  if (plan.isBeep && step !== undefined) void beep($, step.beeps)
+  if (plan.isPopup) {
+    const shown = Math.round(value)
+    $.ui.toast(unit === '°C' ? `${name} is ${shown}°C` : `${name} is at ${shown}%`)
+  }
+}
+
+// One alert when an item reaches a step, with that step's number of beeps, per item: never closer
+// than 10 seconds apart, and no repeat while an item hovers just under a step.
+async function checkAlerts($: EngineInterface, prefs: Prefs, now: number) {
+  if (prefs.features.temp_alert !== true && prefs.features.temp_beep !== true) {
+    alertLevel.clear()
+    return
+  }
+  const seen = new Set<string>()
+  for (const reading of alertReadings(now)) {
+    const rule = prefs.alerts[reading.metric]
+    if (rule === undefined || !rule.on || rule.steps.length === 0) continue
+    const key = `${reading.metric}:${reading.name}`
+    seen.add(key)
+    const level = rule.steps.filter(step => reading.value >= step.at).length
+    const last = alertLevel.get(key) ?? 0
+    if (level > last) {
+      const step = rule.steps[level - 1]
+      const plan = alertPlan(prefs, rule, step)
+      if (!plan.isBeep && !plan.isPopup) {
+        alertLevel.set(key, level)
+        continue
+      }
+      if (now - lastAlertAt < 10_000) continue
+      alertLevel.set(key, level)
+      lastAlertAt = now
+      announceAlert($, reading.name, reading.value, reading.unit, step, plan)
+    } else if (level < last) {
+      const edge = rule.steps[last - 1]?.at
+      if (edge === undefined || reading.value < edge - 3) alertLevel.set(key, level)
+    }
+  }
+  for (const key of [...alertLevel.keys()]) if (!seen.has(key)) alertLevel.delete(key)
+}
+
 async function checkTemps($: EngineInterface, prefs: Prefs, now: number) {
   const sensors: Array<[string, number]> = [...nvidia.values()]
     .filter(one => one.tempC !== undefined && now - one.at < STALE_MS)
     .map(one => [nvidia.size > 1 ? `GPU ${one.index}` : 'GPU', one.tempC as number])
   const hottest = sensors.reduce((top, one) => Math.max(top, one[1]), 0)
 
-  if (prefs.features.temp_alert === true || prefs.features.temp_beep === true) {
-    for (const [name, temp] of sensors) {
-      const level = temp >= prefs.beepFrom ? Math.floor((temp - prefs.beepFrom) / prefs.beepStep) + 1 : 0
-      const last = alertLevel.get(name) ?? 0
-      if (level > last) {
-        alertLevel.set(name, level)
-        if (now - lastAlertAt >= 10_000) {
-          lastAlertAt = now
-          if (prefs.features.temp_beep === true) void beep($, level === 1 ? 1 : 2)
-          if (prefs.features.temp_alert === true) $.ui.toast(`${name} is ${Math.round(temp)}°C`)
-        }
-      } else if (level < last && temp < prefs.beepFrom + prefs.beepStep * (last - 1) - 3) {
-        alertLevel.set(name, level)
-      }
-    }
-  } else {
-    alertLevel.clear()
-  }
-
+  await checkAlerts($, prefs, now)
   // Overheat protection: at the set temperature for 10 seconds, a 30 second
   // warning, then sleep, hibernate or shut down; it cancels if the PC cools.
   if (prefs.overheatAction === 'off' || hottest === 0) {
@@ -1249,7 +1540,30 @@ const agentSeen = new Map<string, string>()
 let toolTotals: Record<string, number> = {}
 let failedTools = 0
 let failedName = ''
-let recentTurns: Array<{ secs: number; usd: number | null; tokens: number }> = []
+let recentTurns: Array<{ secs: number; usd: number | null; tokens: number; model?: string; cache?: number | null }> = []
+
+// The tool counts and recent turns live in this module's variables, which start over when the
+// mod reloads. So they are also kept in the store and read back for the same session (12 hours at most).
+const WORK_KEEP_MS = 12 * 60 * 60 * 1000
+const sessionStart = async ($: EngineInterface): Promise<number | undefined> => {
+  const started = (await $.session.usage().catch(() => null))?.startedAt
+  return typeof started === 'number' ? started : undefined
+}
+const saveWork = async ($: EngineInterface): Promise<void> => {
+  const at = await $.clock.now()
+  const session = await sessionStart($)
+  await $.store.set('work', { at, session, toolTotals, recentTurns }).catch(() => undefined)
+}
+const loadWork = async ($: EngineInterface): Promise<void> => {
+  const saved = obj(await $.store.get('work')) as { at?: number; session?: number; toolTotals?: Record<string, number>; recentTurns?: typeof recentTurns }
+  const now = await $.clock.now()
+  if (typeof saved.at !== 'number' || now - saved.at > WORK_KEEP_MS) return
+  // Only the same session gets its counts back (a mod reload); a new session starts clean.
+  const session = await sessionStart($)
+  if (session === undefined || saved.session !== session) return
+  if (saved.toolTotals !== undefined && typeof saved.toolTotals === 'object') toolTotals = saved.toolTotals
+  if (Array.isArray(saved.recentTurns)) recentTurns = saved.recentTurns.slice(0, 5)
+}
 let currentTurnId = ''
 let isContextWarned = false
 let isBudgetWarned = false
@@ -1440,6 +1754,7 @@ const HELP = [
   '/gauge overheat off|sleep|hibernate|shutdown|cancel   /gauge overheattemp <°C>   (GPU temperature only)',
   '/gauge logsec <seconds>         /gauge testbeep',
   '/gauge on temp_beep | off temp_beep   beeps on or off;  temp_alert = the hot pop-up',
+  '/gauge alert                    pop-up, beeps and steps for CPU, GPU, GPU TEMP, GPU MEM, RAM, DISK',
   '/gauge apps <1-5>               how many top apps to list',
   '/gauge usage                    data used today, week, month',
   '/gauge log                      where the sensor log is saved',
@@ -1528,7 +1843,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
         ? done({ ...prefs, theme: first }, `Theme: ${first}.`)
         : `Themes: ${Object.keys(THEMES).join(', ')}`
     case 'layout':
-      return first === 'rows' || first === 'lines' || first === 'bars' || first === 'classic' || first === 'original'
+      return first === 'rows' || first === 'lines' || first === 'bars' || first === 'classic' || first === 'original' || first === 'card'
         ? done({ ...prefs, layout: first }, `Layout: ${first}.`)
         : 'Use: /gauge layout original|rows|classic|lines|bars   (rows: packed; classic: one line per item; lines: thin text)'
     case 'barstyle':
@@ -1555,6 +1870,15 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
       return first === 'on' || first === 'off'
         ? done({ ...prefs, barBold: first === 'on' }, `Bold filled bars: ${first}.`)
         : 'Use: /gauge barbold on|off'
+    case 'surface':
+    case 'background':
+      return SURFACE_ORDER.includes(first)
+        ? done({ ...prefs, surface: first }, `Background: ${first}.`)
+        : `Use: /gauge surface ${SURFACE_ORDER.join('|')}`
+    case 'btnbold':
+      return first === 'on' || first === 'off'
+        ? done({ ...prefs, btnBold: first === 'on' }, `Bold button text: ${first}.`)
+        : 'Use: /gauge btnbold on|off'
     case 'barsmooth':
       return first === 'off' || first === 'slim' || first === 'medium' || first === 'thick'
         ? done({ ...prefs, barSmooth: first }, `Smooth bars: ${first}.`)
@@ -1651,6 +1975,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
     }
     case 'beepfrom': {
       const next = cleanPrefs({ ...prefs, beepFrom: Number(first) })
+      next.alerts = { ...next.alerts, gpu_temp: { ...next.alerts.gpu_temp!, steps: legacySteps(next.beepFrom, next.beepStep) } }
       return done(next, `Beeps start at ${next.beepFrom}°C, then every ${next.beepStep}°C.`)
     }
     case 'overheat':
@@ -1684,12 +2009,64 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
       return stepHistory($, 'undo')
     case 'redo':
       return stepHistory($, 'redo')
+    case 'alert': {
+      const parts = args.trim().split(/\s+/).slice(1)
+      const usage = [
+        'Use: /gauge alert                         list every item',
+        '     /gauge alert <item> on|off           watch it or not',
+        '     /gauge alert <item> popup on|off     the pop-up',
+        '     /gauge alert <item> beep on|off      the beeps',
+        '     /gauge alert <item> steps 50:1 55:2 60:3   at 50 = 1 beep, at 55 = 2 beeps, at 60 = 3 beeps',
+        '     /gauge alert popup|beep on|off       the pop-up or beeps for every item',
+        '     /gauge alert <item> try 57           plays what happens at that value (to hear your steps)',
+        `Items: ${ALERT_METRICS.map(one => one.id).join(', ')} (also temp, mem)`,
+      ].join('\n')
+      if (parts.length === 0) return [...ALERT_METRICS.map(one => describeAlert(prefs, one.id)), '', usage].join('\n')
+      const head = (parts[0] ?? '').toLowerCase()
+      if ((head === 'popup' || head === 'beep') && (parts[1] === 'on' || parts[1] === 'off')) {
+        const isOn = parts[1] === 'on'
+        const alerts = Object.fromEntries(
+          Object.entries(prefs.alerts).map(([id, rule]) => [id, { ...rule, [head]: isOn }]),
+        ) as Record<string, AlertRule>
+        return done({ ...prefs, alerts }, `${head === 'popup' ? 'Pop-ups' : 'Beeps'} ${parts[1]} for every item.`)
+      }
+      const id = alertId(head)
+      if (id === undefined) return usage
+      const rule = prefs.alerts[id]!
+      const setRule = (next: AlertRule) => done({ ...prefs, alerts: { ...prefs.alerts, [id]: next } }, describeAlert({ ...prefs, alerts: { ...prefs.alerts, [id]: next } }, id))
+      const verb = (parts[1] ?? '').toLowerCase()
+      if (verb === 'on' || verb === 'off') return setRule({ ...rule, on: verb === 'on' })
+      if ((verb === 'popup' || verb === 'beep') && (parts[2] === 'on' || parts[2] === 'off')) {
+        return setRule({ ...rule, [verb]: parts[2] === 'on' })
+      }
+      if (verb === 'try') {
+        const value = Number(parts[2])
+        if (!Number.isFinite(value)) return `Use: /gauge alert ${id} try <value>   (plays what happens when it reaches that value)`
+        const metric = ALERT_METRICS.find(one => one.id === id)!
+        const level = rule.steps.filter(one => value >= one.at).length
+        const step = rule.steps[level - 1]
+        if (step === undefined) return `${metric.label} at ${value}${metric.unit}: below the first step (${rule.steps[0]?.at}${metric.unit}), nothing happens.`
+        const plan = alertPlan(prefs, rule, step)
+        announceAlert($, metric.label, value, metric.unit, step, plan)
+        return `${metric.label} at ${value}${metric.unit}: step ${step.at}${metric.unit}, ${plan.isBeep ? `${step.beeps} beep${step.beeps === 1 ? '' : 's'}` : 'no beep'}, ${plan.isPopup ? 'pop-up shown' : 'no pop-up'}.`
+      }
+      if (verb === 'steps') {
+        const words = parts.slice(2).join(' ').split(/[\s,;]+/).filter(one => one !== '')
+        const parsed = words.map(one => /^(\d+)[:=x](\d+)$/.exec(one))
+        if (words.length === 0 || parsed.some(one => one === null)) return usage
+        const steps = cleanSteps(parsed.map(one => ({ at: Number(one![1]), beeps: Number(one![2]) })))
+        if (steps.length !== words.length) return `Each step is <value 1-120>:<beeps 0-${MAX_BEEPS}>, at most ${MAX_ALERT_STEPS} steps, each value once.`
+        return setRule({ ...rule, steps })
+      }
+      return describeAlert(prefs, id) + '\n' + usage
+    }
     case 'testbeep':
       await beep($, 1)
       await beep($, 2)
       return 'One beep, then two.'
     case 'beepstep': {
       const next = cleanPrefs({ ...prefs, beepStep: Number(first) })
+      next.alerts = { ...next.alerts, gpu_temp: { ...next.alerts.gpu_temp!, steps: legacySteps(next.beepFrom, next.beepStep) } }
       return done(next, `Beeps every ${next.beepStep}°C after ${next.beepFrom}°C.`)
     }
     case 'apps': {
@@ -1704,6 +2081,13 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
         { ...prefs, hidden: word === 'hide' ? [...rest, first] : rest },
         `${first} is ${word === 'hide' ? 'hidden' : 'shown'}.`,
       )
+    }
+    case 'pcbar': {
+      const how = second === 'up' || second === 'down' || second === 'left' || second === 'right' ? second : undefined
+      if (!PC_BARS.includes(first) || how === undefined) {
+        return `Use: /gauge pcbar <${PC_BARS.join('|')}> up|down|left|right   (the Card's PC bars)`
+      }
+      return done({ ...prefs, pcLayout: movePcBar(prefs.pcLayout, first, how) }, `${PC_BAR_NAMES[first] ?? first}: ${how}.`)
     }
     case 'move': {
       const from = prefs.order.indexOf(first)
@@ -1738,6 +2122,35 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
           'Preset original: folder, bars, last turn, today and the PC line, in that order. Every part is still a switch.',
         )
       }
+      if (first === 'card') {
+        // The card: every row on, drawn bars, one rounded box.
+        const features = {
+          ...prefs.features,
+          hdr_folder: true,
+          hdr_git: true,
+          btn_details: true,
+          btn_copy: true,
+          btn_stop: true,
+          session_time: true,
+          prompts_count: true,
+          hdr_cost: true,
+          cpu_load: true,
+          ram_bar: true,
+          ram_text: true,
+          gpu_load: true,
+          gpu_temp: true,
+          gpu_mem: true,
+          disk_space: true,
+          work_toptools: true,
+          work_failed: true,
+          work_recent: true,
+          ctx_break: true,
+        }
+        return done(
+          { ...prefs, layout: 'card', barSmooth: prefs.barSmooth === 'off' ? 'medium' : prefs.barSmooth, isCompact: false, hidden: [], features },
+          'Preset card: the whole dashboard in one rounded box. Every row is still a switch; Undo brings your old look back.',
+        )
+      }
       if (first === 'default') {
         return done(
           {
@@ -1751,6 +2164,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
             barEmpty: '',
             barBold: false,
             barThick: 'normal',
+            surface: 'system',
             barSmooth: 'off',
             colorPc: true,
             colorClaude: true,
@@ -1870,6 +2284,7 @@ export const register: Register = on => {
     speedMs = loaded.speedMs
     usage = obj(await $.store.get('usage')) as Record<string, number>
     await loadDays($, await $.clock.now())
+    await loadWork($)
 
     timers.push(
       $.clock.every(TICK_MS, () => tick($, generation)),
@@ -1915,6 +2330,7 @@ export const register: Register = on => {
   on('tool.call', async ($, e, next) => {
     const name = String(e.tool)
     toolTotals = { ...toolTotals, [name]: (toolTotals[name] ?? 0) + 1 }
+    void saveWork($)
     await update($, turnAtom, turn => ({
       ...turn,
       tool: name,
@@ -1957,7 +2373,8 @@ export const register: Register = on => {
       }
     }).catch(() => undefined)
     await addToday($, now, total, cost ?? 0).catch(() => undefined)
-    recentTurns = [{ secs: Math.round(e.durationMs / 1000), usd: cost, tokens: total }, ...recentTurns].slice(0, 5)
+    recentTurns = [{ secs: Math.round(e.durationMs / 1000), usd: cost, tokens: total, model: used?.model, cache }, ...recentTurns].slice(0, 5)
+    await saveWork($)
     const settings = await read($, prefsAtom)
     if (
       settings.features.alert_cache === true &&
@@ -1979,6 +2396,26 @@ export const register: Register = on => {
     const prefs = await read($, prefsAtom)
     const sections = [...new Set(FEATURES.map(one => one[1]))]
     const mark = (isOn: boolean) => (isOn ? '[x]' : '[ ]')
+    // Undo and Redo again beside each group of buttons, so there is no need to scroll back up.
+    const historyBtns = (tag: string) => (
+      <Box key={`hist-${tag}`} gap={1}>
+        <Button
+          key={`undo-${tag}`}
+          label={`↶ Undo (${undoStack.length})`}
+          onPress={() => {
+            void stepHistory($, 'undo')
+          }}
+        />
+        <Button
+          key={`redo-${tag}`}
+          label={`↷ Redo (${redoStack.length})`}
+          onPress={() => {
+            void stepHistory($, 'redo')
+          }}
+        />
+      </Box>
+    )
+
     return (
       <Box flexDirection="column" gap={1}>
         <Text weight="bold">Gauge settings (click to turn on or off)</Text>
@@ -2034,19 +2471,45 @@ export const register: Register = on => {
         </Box>
         <Text dimColor>Try anything, nothing is lost: Save keeps a look, the other buttons bring one back, and Undo takes back the last step.</Text>
         <Text dimColor>{NEEDS_ADMIN}</Text>
-        <Text weight="bold">Rows</Text>
-        <Box gap={1} flexWrap="wrap">
-          {ROWS.map(id => (
-            <Button
-              key={`row-${id}`}
-              label={`${mark(!prefs.hidden.includes(id))} ${id}`}
-              onPress={() => flipRow($, id)}
-            />
+        <Box gap={2} alignItems="center"><Text weight="bold">Rows (on or off, and their order)</Text>{historyBtns('rows')}</Box>
+        <Box flexDirection="column">
+          {prefs.order.map(id => (
+            <Box key={`rowbox-${id}`} gap={1}>
+              <Button
+                key={`row-${id}`}
+                label={`${mark(!prefs.hidden.includes(id))} ${id}`}
+                onPress={() => flipRow($, id)}
+              />
+              <Button key={`rowup-${id}`} label="▲" onPress={() => { void runCommand($, `move ${id} up`) }} />
+              <Button key={`rowdown-${id}`} label="▼" onPress={() => { void runCommand($, `move ${id} down`) }} />
+            </Box>
+          ))}
+        </Box>
+        <Box gap={2} alignItems="center"><Text weight="bold">PC bars on the Card (order and side)</Text>{historyBtns('pcbars')}</Box>
+        <Box gap={4} flexWrap="wrap">
+          {(['left', 'right'] as const).map(side => (
+            <Box key={`pcside-${side}`} flexDirection="column">
+              <Text dimColor>{side === 'left' ? 'Left column' : 'Right column'}</Text>
+              {prefs.pcLayout[side].map(id => (
+                <Box key={`pcbar-${id}`} gap={1} alignItems="center">
+                  <Box width={10}>
+                    <Text>{PC_BAR_NAMES[id] ?? id}</Text>
+                  </Box>
+                  <Button key={`pcup-${id}`} label="▲" onPress={() => setPref($, { pcLayout: movePcBar(prefs.pcLayout, id, 'up') })} />
+                  <Button key={`pcdown-${id}`} label="▼" onPress={() => setPref($, { pcLayout: movePcBar(prefs.pcLayout, id, 'down') })} />
+                  <Button
+                    key={`pcflip-${id}`}
+                    label={side === 'left' ? 'to right ▶' : '◀ to left'}
+                    onPress={() => setPref($, { pcLayout: movePcBar(prefs.pcLayout, id, side === 'left' ? 'right' : 'left') })}
+                  />
+                </Box>
+              ))}
+            </Box>
           ))}
         </Box>
         {sections.map(section => (
           <Box key={section} flexDirection="column">
-            <Text weight="bold">{section}</Text>
+            <Box gap={2} alignItems="center"><Text weight="bold">{section}</Text>{historyBtns(`s-${section}`)}</Box>
             <Box gap={1} flexWrap="wrap">
               {FEATURES.filter(one => one[1] === section).map(one => (
                 <Button
@@ -2071,15 +2534,31 @@ export const register: Register = on => {
             onPress={() => setPref($, { place: 'below' })}
           />
         </Box>
-        <Text weight="bold">Quick looks (one click each)</Text>
+        <Box gap={2} alignItems="center"><Text weight="bold">Quick looks (one click each)</Text>{historyBtns('looks')}</Box>
         <Box gap={1} flexWrap="wrap">
           <Button key="look-first" label="First look (as built)" onPress={() => { void runCommand($, 'preset default') }} />
+          <Button key="look-card" label="Card (full dashboard)" onPress={() => { void runCommand($, 'preset card') }} />
           <Button key="look-original" label="Original" onPress={() => { void runCommand($, 'preset original') }} />
           <Button key="look-clear" label="Clear (bold bars)" onPress={() => { void runCommand($, 'preset clear') }} />
           <Button key="look-rows" label="Rows" onPress={() => { void runCommand($, 'layout rows') }} />
           <Button key="look-lines" label="Thin text" onPress={() => { void runCommand($, 'layout lines') }} />
           <Button key="look-bars" label="Wide bars" onPress={() => { void runCommand($, 'layout bars') }} />
           <Button key="look-min" label="Minimal" onPress={() => { void runCommand($, 'preset minimal') }} />
+        </Box>
+        <Box gap={2} alignItems="center"><Text weight="bold">Background (the whole strip)</Text>{historyBtns('bg')}</Box>
+        <Box gap={1} flexWrap="wrap">
+          <Button key="bg-light" label={`${prefs.surface === 'light' ? '● ' : ''}Light`} onPress={() => setPref($, { surface: 'light' })} />
+          <Button key="bg-system" label={`${prefs.surface === 'system' ? '● ' : ''}System (follow the app)`} onPress={() => setPref($, { surface: 'system' })} />
+          <Button key="bg-dark" label={`${prefs.surface === 'dark' ? '● ' : ''}Dark`} onPress={() => setPref($, { surface: 'dark' })} />
+          <Button key="btn-bold" label={` Bold button text`} onPress={() => setPref($, { btnBold: !prefs.btnBold })} />
+          <Button
+            key="bg-more"
+            label={`More colors: ${['paper', 'midnight', 'forest', 'sunset', 'plum'].includes(prefs.surface) ? `● ${SURFACES[prefs.surface]?.label ?? ''}` : 'Paper, Midnight, Forest, Sunset, Plum'}`}
+            onPress={() => {
+              const more = ['paper', 'midnight', 'forest', 'sunset', 'plum']
+              setPref($, { surface: more[(more.indexOf(prefs.surface) + 1) % more.length] ?? 'paper' })
+            }}
+          />
         </Box>
         <Text weight="bold">Look</Text>
         <Box gap={1} flexWrap="wrap">
@@ -2088,7 +2567,7 @@ export const register: Register = on => {
             label={`Layout: ${prefs.layout}`}
             onPress={() =>
               setPref($, {
-                layout: prefs.layout === 'rows' ? 'classic' : prefs.layout === 'classic' ? 'original' : prefs.layout === 'original' ? 'lines' : prefs.layout === 'lines' ? 'bars' : 'rows',
+                layout: prefs.layout === 'rows' ? 'classic' : prefs.layout === 'classic' ? 'original' : prefs.layout === 'original' ? 'lines' : prefs.layout === 'lines' ? 'bars' : prefs.layout === 'bars' ? 'card' : 'rows',
               })
             }
           />
@@ -2220,9 +2699,9 @@ export const register: Register = on => {
           {([
             ['tempWarn', 'Warm from', 20, 120, 5],
             ['tempHigh', 'Very hot from', 20, 120, 5],
-            ['beepFrom', 'First beep at', 30, 95, 5],
+
             ['overheatTemp', 'Overheat action at', 60, 120, 5],
-            ['beepStep', 'Beep every', 1, 20, 1],
+
           ] as const).map(([key, label, low, high, amount]) => (
             <Box key={key} gap={1}>
               <Text>{label}: {prefs[key]}°C</Text>
@@ -2241,7 +2720,7 @@ export const register: Register = on => {
           <Box gap={1}>
             <Button
               key="beep-switch"
-              label={`${mark(prefs.features.temp_beep === true)} Beep as it gets hotter`}
+              label={`${mark(prefs.features.temp_beep === true)} Beeps (all items)`}
               onPress={() => flip($, 'temp_beep')}
             />
             <Button
@@ -2271,12 +2750,76 @@ export const register: Register = on => {
             />
             <Button
               key="popup-switch"
-              label={`${mark(prefs.features.temp_alert === true)} Hot pop-up`}
+              label={`${mark(prefs.features.temp_alert === true)} Pop-ups (all items)`}
               onPress={() => flip($, 'temp_alert')}
             />
           </Box>
         </Box>
-        <Text dimColor>{'More: /gauge color ok|warn|high #rrggbb · /gauge icon <key> <symbol> · /gauge name <label> <text>'}</Text>
+        <Text weight="bold">Alerts: each item has its own pop-up, beeps and steps</Text>
+        <Text dimColor>At each step the item beeps that many times (0 = pop-up only).</Text>
+        <Box flexDirection="column">
+          {ALERT_METRICS.map(metric => {
+            const rule = prefs.alerts[metric.id]
+            if (rule === undefined) return null
+            const id = metric.id
+            return (
+              <Box key={`al-${id}`} flexDirection="column">
+                <Box gap={1}>
+                  <Text weight="bold">{metric.label}</Text>
+                  <Button key={`al-on-${id}`} label={`${mark(rule.on)} Watch`} onPress={() => editAlert($, id, r => ({ ...r, on: !r.on }))} />
+                  <Button key={`al-pop-${id}`} label={`${mark(rule.popup)} Pop-up`} onPress={() => editAlert($, id, r => ({ ...r, popup: !r.popup }))} />
+                  <Button key={`al-beep-${id}`} label={`${mark(rule.beep)} Beep`} onPress={() => editAlert($, id, r => ({ ...r, beep: !r.beep }))} />
+                  {rule.steps.length < MAX_ALERT_STEPS && (
+                    <Button
+                      key={`al-add-${id}`}
+                      label="Add a step"
+                      onPress={() =>
+                        editAlert($, id, r => {
+                          const top = r.steps[r.steps.length - 1]
+                          const at = Math.min(120, (top?.at ?? 45) + 5)
+                          return { ...r, steps: [...r.steps, { at, beeps: Math.min(MAX_BEEPS, (top?.beeps ?? 0) + 1) }] }
+                        })
+                      }
+                    />
+                  )}
+                </Box>
+                {rule.steps.map((step, index) => (
+                  <Box key={`al-step-${id}-${index}`} gap={1}>
+                    <Text>{`  at ${step.at}${metric.unit} → ${step.beeps} beep${step.beeps === 1 ? '' : 's'}`}</Text>
+                    <Button
+                      key={`al-at-minus-${id}-${index}`}
+                      label="−5"
+                      onPress={() => editAlert($, id, r => ({ ...r, steps: r.steps.map((one, at) => (at === index ? { ...one, at: Math.max(1, one.at - 5) } : one)) }))}
+                    />
+                    <Button
+                      key={`al-at-plus-${id}-${index}`}
+                      label="+5"
+                      onPress={() => editAlert($, id, r => ({ ...r, steps: r.steps.map((one, at) => (at === index ? { ...one, at: Math.min(120, one.at + 5) } : one)) }))}
+                    />
+                    <Button
+                      key={`al-b-minus-${id}-${index}`}
+                      label="−beep"
+                      onPress={() => editAlert($, id, r => ({ ...r, steps: r.steps.map((one, at) => (at === index ? { ...one, beeps: Math.max(0, one.beeps - 1) } : one)) }))}
+                    />
+                    <Button
+                      key={`al-b-plus-${id}-${index}`}
+                      label="+beep"
+                      onPress={() => editAlert($, id, r => ({ ...r, steps: r.steps.map((one, at) => (at === index ? { ...one, beeps: Math.min(MAX_BEEPS, one.beeps + 1) } : one)) }))}
+                    />
+                    {rule.steps.length > 1 && (
+                      <Button
+                        key={`al-del-${id}-${index}`}
+                        label="Remove"
+                        onPress={() => editAlert($, id, r => ({ ...r, steps: r.steps.filter((_, at) => at !== index) }))}
+                      />
+                    )}
+                  </Box>
+                ))}
+              </Box>
+            )
+          })}
+        </Box>
+        <Text dimColor>{'More: /gauge alert · /gauge color ok|warn|high #rrggbb · /gauge icon <key> <symbol> · /gauge name <label> <text>'}</Text>
       </Box>
     )
   })
@@ -2452,6 +2995,11 @@ export const register: Register = on => {
     const pc = await read($, pcAtom)
     await read($, tickAtom)
     const usageNow = await $.session.usage()
+    // What fills the context window (Messages, MCP tools, System prompt, Skills), only when asked for.
+    const ctxBreak: Array<{ name: string; tokens: number }> =
+      prefs.features.ctx_break === true
+        ? ((await $.session.usage({ breakdown: 'summary' }).catch(() => null))?.context.breakdown?.categories ?? []).filter(one => !/free space|autocompact|\(deferred\)/i.test(one.name))
+        : []
     const now = await $.clock.now()
     const cwd = await $.session.cwd()
     const ui = $.ui.resolve(e)
@@ -2474,13 +3022,15 @@ export const register: Register = on => {
     const week = limit('seven_day')
     const context = usageNow.context
 
-    const viewBtn0 = (
-      <Button
-        key="view"
-        label={prefs.isCompact ? 'Expand' : 'Compact'}
-        onPress={() => setPref($, { isCompact: !prefs.isCompact })}
-      />
-    )
+    // The Compact button can be switched off, but it stays while the strip is compact, so there is always a way back.
+    const viewBtn0 =
+      f.btn_compact === false && !prefs.isCompact ? null : (
+        <Button
+          key="view"
+          label={prefs.isCompact ? 'Expand' : 'Compact'}
+          onPress={() => setPref($, { isCompact: !prefs.isCompact })}
+        />
+      )
     const detailsBtn0 =
       f.btn_details === true ? (
         <Button
@@ -2494,7 +3044,7 @@ export const register: Register = on => {
     // One click moves the strip above or below the message box; the gear opens every setting.
     const gear0 = (
       <Box key="gear-group" gap={1}>
-        {undoStack.length > 0 && (
+        {f.btn_undo !== false && undoStack.length > 0 && (
           <Button
             key="undo"
             label="↶ Undo"
@@ -2503,7 +3053,7 @@ export const register: Register = on => {
             }}
           />
         )}
-        {redoStack.length > 0 && (
+        {f.btn_undo !== false && redoStack.length > 0 && (
           <Button
             key="redo"
             label="↷ Redo"
@@ -2512,11 +3062,13 @@ export const register: Register = on => {
             }}
           />
         )}
-        <Button
-          key="move"
-          label={prefs.place === 'above' ? '↓ Move down' : '↑ Move up'}
-          onPress={() => setPref($, { place: prefs.place === 'above' ? 'below' : 'above' })}
-        />
+        {(f.btn_move !== false || prefs.place === 'below') && (
+          <Button
+            key="move"
+            label={prefs.place === 'above' ? '↓ Move down' : '↑ Move up'}
+            onPress={() => setPref($, { place: prefs.place === 'above' ? 'below' : 'above' })}
+          />
+        )}
         <Button
           key="gear"
           label="⚙"
@@ -2552,17 +3104,22 @@ export const register: Register = on => {
         />,
       )
     }
-    if (f.btn_stop === true && turn.startedAt !== null && currentTurnId !== '') {
-      extraBtns.push(
+    const stopBtn =
+      f.btn_stop === true && turn.startedAt !== null && currentTurnId !== '' ? (
         <Button
           key="stop"
           label="Stop"
+          plain
           onPress={() => {
             void $.turn.abort({ turnId: currentTurnId })
           }}
-        />,
-      )
-    }
+        >
+          <Text weight="bold" color={color('high')}>■ STOP</Text>
+        </Button>
+      ) : null
+    // On the card, Stop sits in the Working row, but only while that row is drawn (not hidden, not compact).
+    const stopInWork = prefs.layout === 'card' && !prefs.isCompact && prefs.order.includes('work') && !prefs.hidden.includes('work')
+    if (!stopInWork && stopBtn !== null) extraBtns.push(stopBtn)
 
     const view = isBelow ? (
       <Button
@@ -2609,10 +3166,13 @@ export const register: Register = on => {
     )
 
     const isThin = prefs.layout === 'lines'
-    const isRows = prefs.layout === 'rows' || prefs.layout === 'classic'
+    const isCard = prefs.layout === 'card'
+    const isRows = prefs.layout === 'rows' || prefs.layout === 'classic' || isCard
+    const smoothMode: typeof prefs.barSmooth = prefs.barSmooth !== 'off' ? prefs.barSmooth : isCard ? 'medium' : 'off'
     const isOriginal = prefs.layout === 'original'
+    // Every disk ("Disk C:", "Disk D:") shares the Disk icon unless one has its own.
     const ico = (key: string) => {
-      const icon = iconFor(prefs, key)
+      const icon = iconFor(prefs, key) || (/^disk /i.test(key) ? iconFor(prefs, 'Disk') : '')
       return icon === '' ? '' : `${icon} `
     }
     const nameOf = (label: string) => prefs.names[`label:${label}`] ?? label
@@ -2628,19 +3188,23 @@ export const register: Register = on => {
       tip?: TipKind,
     ) => {
       const parts = barParts(prefs, percent, cells)
-      if (prefs.barSmooth !== 'off' && Svg !== undefined && e.surface === 'desktop') {
+      if (smoothMode !== 'off' && Svg !== undefined && e.surface === 'desktop') {
         // A drawn bar with rounded ends: a track and a fill, in the theme's colors.
-        const height = prefs.barSmooth === 'slim' ? 6 : prefs.barSmooth === 'medium' ? 9 : 13
-        const width = Math.max(3, Math.round((cells * prefs.barWidth) / 10)) * 9
+        const height = smoothMode === 'slim' ? 6 : smoothMode === 'medium' ? 9 : 13
+        const width = Math.max(3, Math.round((cells * prefs.barWidth) / 10)) * 14
         const filled = Math.round((Math.max(0, Math.min(100, percent)) / 100) * width)
         const track = prefs.barEmpty === '' ? '#4b5563' : prefs.barEmpty
         const fill = color(kind)
         const source = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="${width}" height="${height}" rx="${height / 2}" fill="${track}" fill-opacity="0.55"/>${filled > 0 ? `<rect width="${Math.max(filled, height)}" height="${height}" rx="${height / 2}" fill="${fill}"/>` : ''}</svg>`
         const smooth = (
           <Box key={label} gap={1} alignItems="center">
-            <Text size={sz}>{ico(label)}{nameOf(label)}</Text>
+            <Box width={11}>
+              <Text size={sz} wrap="truncate-end">{ico(label)}{nameOf(label)}</Text>
+            </Box>
             <Svg key={`bar-${label}`} source={source} alt={`${label} ${Math.round(percent)}%`} width={width} height={height} />
-            <Text size={sz}>{text}</Text>
+            <Box minWidth={14}>
+              <Text size={sz}>{text}</Text>
+            </Box>
           </Box>
         )
         return tip === undefined ? smooth : hoverWrap(tip, label, smooth)
@@ -2652,18 +3216,24 @@ export const register: Register = on => {
       )
       return tip === undefined ? body : hoverWrap(tip, label, body)
     }
-    const pcParts = (): { bars: Array<ReturnType<typeof bar>>; lead: Seg[]; segs: Seg[] } => {
+    const pcParts = (): { bars: Array<ReturnType<typeof bar>>; right: Array<ReturnType<typeof bar>>; lead: Seg[]; segs: Seg[] } => {
       const bars: Array<ReturnType<typeof bar>> = []
+      // The card draws two columns: CPU, RAM, Disk on the left; GPU, GPU TEMP, GPU MEM on the right.
+      const right: Array<ReturnType<typeof bar>> = []
+      const slots: Record<string, Array<ReturnType<typeof bar>>> = {}
       const lead: Seg[] = []
       if (pc === null || now - pc.at > STALE_MS) {
-        return { bars, lead, segs: [{ key: 'start', text: 'PC gauges starting...' }] }
+        return { bars, right, lead, segs: [{ key: 'start', text: 'PC gauges starting...' }] }
       }
       const gpu = pc.gpus[0]
       // A thin strip draws each gauge as a colored word; the wide one as a bar.
       const load = (label: string, percent: number, text: string, kind: 'ok' | 'warn' | 'high') => {
         const tip: TipKind | undefined = label === 'CPU' || label === 'RAM' || label === 'GPU' ? label : undefined
         if (isThin || isOriginal) lead.push({ key: label, text: `${label} ${text}`, color: color(kind), tip })
-        else if (isRows) bars.push(meter(label, percent, text, kind, 8, tip))
+        else if (isRows && isCard) {
+          const id = label === 'CPU' ? 'cpu' : label === 'RAM' ? 'ram' : label === 'GPU' ? 'gpu' : /TEMP$/.test(label) ? 'gpu_temp' : /MEM$/.test(label) ? 'gpu_mem' : 'disk'
+          ;(slots[id] ??= []).push(meter(label, percent, text, kind, 8, tip))
+        } else if (isRows) bars.push(meter(label, percent, text, kind, 8, tip))
         else {
           const one = bar(label, percent, text, kind)
           bars.push(tip === undefined ? one : hoverWrap(tip, label, one))
@@ -2673,12 +3243,37 @@ export const register: Register = on => {
         load('CPU', pc.cpuLoad, `${pct(pc.cpuLoad)}${f.cpu_clock === true && pc.cpuMhz !== undefined ? ` ${(pc.cpuMhz / 1000).toFixed(1)}GHz` : ''}`, pcLevel(prefs, pc.cpuLoad))
       }
       if (f.gpu_load === true && gpu !== undefined) {
-        const isHot = f.gpu_temp === true && gpu.tempC !== undefined && tempKind(prefs, gpu.tempC) !== 'ok'
-        load('GPU', gpu.load, `${pct(gpu.load)}${f.gpu_temp === true && gpu.tempC !== undefined ? ` ${Math.round(gpu.tempC)}°C` : ''}`, isHot && gpu.tempC !== undefined ? tempKind(prefs, gpu.tempC) : pcLevel(prefs, gpu.load))
+        const isHot = !isCard && f.gpu_temp === true && gpu.tempC !== undefined && tempKind(prefs, gpu.tempC) !== 'ok'
+        load('GPU', gpu.load, `${pct(gpu.load)}${f.gpu_temp === true && !isCard && gpu.tempC !== undefined ? ` ${Math.round(gpu.tempC)}°C` : ''}`, isHot && gpu.tempC !== undefined ? tempKind(prefs, gpu.tempC) : pcLevel(prefs, gpu.load))
       }
       if (f.ram_bar === true && pc.ramUsedGb !== undefined && pc.ramTotalGb !== undefined) {
         const share = (pc.ramUsedGb / pc.ramTotalGb) * 100
         load('RAM', share, f.ram_text === true ? `${gb(pc.ramUsedGb)}/${gb(pc.ramTotalGb)}G` : pct(share), pcLevel(prefs, share))
+      }
+
+      if (isCard) {
+        pc.gpus.forEach((one, index) => {
+          const tag = pc.gpus.length > 1 ? `GPU ${index} ` : 'GPU '
+          if (f.gpu_temp === true && one.tempC !== undefined) {
+            load(`${tag}TEMP`.trim(), Math.min(100, (one.tempC / Math.max(1, prefs.tempHigh)) * 100), `${Math.round(one.tempC)}°C`, tempKind(prefs, one.tempC))
+          }
+          if (f.gpu_mem === true && one.memUsedMb !== undefined && one.memTotalMb !== undefined && one.memTotalMb > 0) {
+            const share = (one.memUsedMb / one.memTotalMb) * 100
+            load(`${tag}MEM`.trim(), share, `${pct(share)} ${gb(one.memUsedMb / 1024)} / ${gb(one.memTotalMb / 1024)} GB`, pcLevel(prefs, share))
+          }
+        })
+        if (f.disk_space === true) {
+          for (const disk of pc.disks) {
+            if (disk.totalGb <= 0) continue
+            const used = ((disk.totalGb - disk.freeGb) / disk.totalGb) * 100
+            load(`DISK ${disk.name}`, used, `${pct(used)} ${gb(disk.freeGb)} GB free`, pcLevel(prefs, used))
+          }
+        }
+      }
+
+      if (isCard) {
+        for (const id of prefs.pcLayout.left) bars.push(...(slots[id] ?? []))
+        for (const id of prefs.pcLayout.right) right.push(...(slots[id] ?? []))
       }
 
       const segs: Seg[] = []
@@ -2696,10 +3291,10 @@ export const register: Register = on => {
         const tag = pc.gpus.length > 1 ? `GPU ${index}` : 'GPU'
         if (f.gpu_load !== true && f.gpu_temp !== true) return
         const isMerged = f.gpu_load === true && index === 0
-        if (f.gpu_temp === true && one.tempC !== undefined && !isMerged) {
+        if (f.gpu_temp === true && one.tempC !== undefined && !isMerged && !isCard) {
           segs.push({ key: `gt${index}`, text: `${tag} ${Math.round(one.tempC)}°C`, color: color(tempKind(prefs, one.tempC)) })
         }
-        if (f.gpu_mem === true && one.memUsedMb !== undefined && one.memTotalMb !== undefined) {
+        if (f.gpu_mem === true && !isCard && one.memUsedMb !== undefined && one.memTotalMb !== undefined) {
           segs.push({ key: `gm${index}`, text: `${tag} memory ${gb(one.memUsedMb / 1024)}/${gb(one.memTotalMb / 1024)} GB` })
         }
         if (f.gpu_power === true && one.watts !== undefined) {
@@ -2715,7 +3310,7 @@ export const register: Register = on => {
       }
       for (const disk of pc.disks) {
         const parts: string[] = []
-        if (f.disk_space === true) parts.push(`${gb(disk.freeGb)} of ${gb(disk.totalGb)} GB free`)
+        if (f.disk_space === true && !isCard) parts.push(`${gb(disk.freeGb)} of ${gb(disk.totalGb)} GB free`)
         if (f.disk_busy === true && disk.busy !== undefined) parts.push(`${pct(disk.busy)} busy`)
         if (f.disk_speed === true && disk.readBps !== undefined && disk.writeBps !== undefined) {
           parts.push(`R ${rate(disk.readBps, 'bytes')} W ${rate(disk.writeBps, 'bytes')}`)
@@ -2771,7 +3366,7 @@ export const register: Register = on => {
         segs.push({ key: 'topmem', text: `Top memory: ${pc.topMemory.slice(0, prefs.apps).map(one => `${one.name} ${gb(one.value / 1024)} GB`).join(', ')}` })
       }
 
-      return { bars, lead, segs }
+      return { bars, right, lead, segs }
     }
 
     const words = (list: Seg[]) =>
@@ -2865,11 +3460,28 @@ export const register: Register = on => {
         />
       )
     }
-    const pcRow = () => {      const { bars, lead, segs } = pcParts()
+    const pcRow = () => {
+      const { bars, right, lead, segs } = pcParts()
       const all = [...lead, ...segs]
+      if (isCard && isRows) {
+        return (
+          <Box key="pc" flexDirection="column">
+            <Box columnGap={4}>
+              {bars.length > 0 && <Box key="pc-left" flexDirection="column" flexShrink={0}>{bars}</Box>}
+              {right.length > 0 && <Box key="pc-right" flexDirection="column" flexShrink={0}>{right}</Box>}
+            </Box>
+            {all.length > 0 && (
+              <Box columnGap={3} flexWrap="wrap">
+                {words(all)}
+                {appsChip()}
+              </Box>
+            )}
+          </Box>
+        )
+      }
       if (isRows) {
         return (
-          <Box key="pc" gap={3} flexWrap="wrap">
+          <Box key="pc" columnGap={3} rowGap={isCard ? 0 : 3} flexWrap="wrap">
             {bars}
             {words(all)}
             {appsChip()}
@@ -2904,11 +3516,15 @@ export const register: Register = on => {
             .filter(one => one !== '')
             .join(' · ')
 
-    const headBits = () => {
-      const bits = [
+    const headBitList = (): string[] =>
+      [
         f.session_time === true ? `session ${span(now - usageNow.startedAt)}` : '',
         f.prompts_count === true ? `${turn.prompts} prompts` : '',
       ].filter(one => one !== '')
+    const headBitsText = () => headBitList().join(' · ')
+
+    const headBits = () => {
+      const bits = headBitList()
       return bits.length === 0 ? null : (
         <Text key="head-bits" size={sz} dimColor>
           {bits.join(' · ')}
@@ -2924,7 +3540,7 @@ export const register: Register = on => {
 
     // "Last turn 12s on claude-opus-5-5 · est. $1.49 · cache 74% · idle <1m"
     const lastBits = (): string[] => {
-      if (turn.lastSeconds === null || turn.startedAt !== null) return []
+      if (turn.lastSeconds === null) return []
       const head = [
         'Last turn',
         f.last_len !== false ? seconds(turn.lastSeconds * 1000) : '',
@@ -2936,15 +3552,18 @@ export const register: Register = on => {
         head,
         f.last_cost !== false && turn.lastCost !== null ? `est. $${turn.lastCost.toFixed(2)}` : '',
         f.last_cache !== false && turn.lastCache !== null ? `cache ${pct(turn.lastCache)}` : '',
-        f.last_idle !== false ? idleText : '',
+        f.last_idle !== false && turn.startedAt === null ? idleText : '',
       ].filter(one => one !== '')
     }
 
     const workLine = () =>
       turn.startedAt === null ? null : (
-        <Text key="work" size={sz} color={color('warn')}>
-          {ico('work')}Working {seconds(now - turn.startedAt)}{f.work_tool === true && turn.tool !== '' ? ` · ${turn.tool}` : ''}{f.work_count === true ? ` · ${turn.toolCount} tools` : ''}
-        </Text>
+        <Box key="work" gap={2} alignItems="center">
+          <Text size={sz} weight="bold">
+            {ico('work')}Working {seconds(now - turn.startedAt)}{f.work_tool === true && turn.tool !== '' ? ` · ${turn.tool}` : ''}{f.work_count === true ? ` · ${turn.toolCount} tools used` : ''}
+          </Text>
+          {stopInWork && stopBtn}
+        </Box>
       )
 
     const agentLines = (): RenderChildren[] => {
@@ -3131,7 +3750,7 @@ export const register: Register = on => {
           )
         case 'work':
           return turn.startedAt === null ? null : (
-            <Text key="work" size={sz} color={color('warn')}>
+            <Text key="work" size={sz} weight="bold">
               Working {seconds(now - turn.startedAt)}
               {turn.tool !== '' ? ` · ${turn.tool}` : ''} · {turn.toolCount} tools
             </Text>
@@ -3152,6 +3771,104 @@ export const register: Register = on => {
     const shown = prefs.order.filter(id => !prefs.hidden.includes(id))
 
     if (isOriginal) return originalLayout()
+
+    // The card: the whole dashboard in one rounded box, a bar per figure in even
+    // columns. Every row is still its own switch (Settings, or /gauge on <name>).
+    const cardLayout = () => {
+      const short = cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd
+      const folder = prefs.path === 'full' ? cwd : short
+      const rows: RenderChildren[] = []
+      // Context est., Recent and Most used each have their own switch and are drawn
+      // even when the Last turn row is hidden: after it, or before Today, or at the end.
+      let extrasDone = false
+      const pushExtras = () => {
+        if (extrasDone) return
+        extrasDone = true
+        const split = ctxBreak.filter(one => one.tokens > 0).sort((a, b) => b.tokens - a.tokens).slice(0, 8)
+        if (split.length > 0) {
+          rows.push(
+            <Text key="ctxbreak" size={sz} dimColor>
+              {ico('Context')}Context est. · {split.map(one => `${one.name} ${tokens(one.tokens)}`).join(' · ')}
+            </Text>,
+          )
+        }
+        if (f.work_recent === true && recentTurns.length > 0) {
+          rows.push(
+            <Text key="recent" size={sz} dimColor>
+              {ico('recent')}Recent: {recentTurns.map(one => `${one.secs}s${one.model !== undefined && one.model !== '' ? ` ${modelLabel(prefs, one.model).replace(/^claude-/, '')}` : ''}${one.cache !== undefined && one.cache !== null ? ` ${pct(one.cache)}` : ''}${one.usd !== null ? ` $${one.usd.toFixed(2)}` : ''}`).join(' · ')}
+            </Text>,
+          )
+        }
+        const top = Object.entries(toolTotals).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([name, count]) => `${name} ${count}`)
+        if (f.work_toptools === true && top.length > 0) {
+          rows.push(
+            <Text key="toptools" size={sz} dimColor>
+              {ico('tools')}Most used: {top.join(', ')}{f.work_failed === true ? ` · ${failedTools} failed tools` : ''}
+            </Text>,
+          )
+        }
+      }
+      for (const id of shown) {
+        if (id === 'head') {
+          rows.push(
+            <Box key="head" gap={2} alignItems="center">
+              <Box flexShrink={1} flexGrow={1} overflow="hidden">
+                <Text size={sz} wrap="truncate-end">
+                  {f.hdr_folder === true ? `${ico('folder')}${folder}` : ''}
+                  {f.hdr_git === true && git !== null ? `  ${ico('branch')}${gitText()}` : ''}
+                  {headBitsText() !== '' ? `  ${headBitsText()}` : ''}
+                  {f.hdr_cost === true && usageNow.cost !== undefined ? `  ${ico('cost')}est. $${usageNow.cost.usd.toFixed(2)}` : ''}
+                </Text>
+              </Box>
+              <Box gap={1} flexShrink={0}>
+                {extraBtns}{detailsBtn}{view}{gear}
+              </Box>
+            </Box>,
+          )
+        } else if (id === 'context') {
+          if (context.percent !== undefined) {
+            rows.push(
+              meter('Context', context.percent, `${pct(context.percent)}${f.ctx_tokens !== false && context.tokens !== undefined ? `  ${tokens(context.tokens)} / ${tokens(context.window)}` : ''}`, claudeLevel(prefs, context.percent), 8),
+            )
+          }
+        } else if (id === 'limits') {
+          if (five !== undefined || week !== undefined) {
+            rows.push(
+              <Box key="limits" columnGap={3} rowGap={0} flexWrap="wrap">
+                {five !== undefined && meter('5-hour', five.percentUsed, `${pct(five.percentUsed)}${f.reset_times !== false && resetText(five.resetsAt) !== '' ? `  ${resetText(five.resetsAt)}` : ''}`, claudeLevel(prefs, five.percentUsed), 8)}
+                {week !== undefined && meter('Weekly', week.percentUsed, `${pct(week.percentUsed)}${f.reset_times !== false && resetText(week.resetsAt) !== '' ? `  ${resetText(week.resetsAt)}` : ''}`, claudeLevel(prefs, week.percentUsed), 8)}
+              </Box>,
+            )
+          }
+        } else if (id === 'work') {
+          const line = workLine()
+          if (line !== null) rows.push(line)
+        } else if (id === 'last') {
+          const bits = lastBits()
+          if (bits.length > 0) {
+            rows.push(<Text key="last" size={sz} dimColor>{ico('last')}{bits.join(' · ')}</Text>)
+          }
+          pushExtras()
+        } else if (id === 'today') {
+          pushExtras()
+          const line = todayLine()
+          if (line !== null) rows.push(line)
+        } else if (id === 'pc') {
+          rows.push(pcRow())
+        }
+      }
+      pushExtras()
+      if (f.ctx_warn !== false && context.percent !== undefined && context.percent >= prefs.ctxWarn) {
+        rows.push(<Text key="ctxwarn" size={sz} color={color('high')}>⚠ Context is {pct(context.percent)} full: consider /compact</Text>)
+      }
+      return (
+        <Box key="gauge-card" flexDirection="column" paddingX={1} {...(prefs.surface === 'system' ? { borderStyle: 'round', borderDimColor: true } : {})}>
+          {rows}
+          {agentLines()}
+        </Box>
+      )
+    }
+    if (isCard) return cardLayout()
 
     // Rows: icons and text bars. "rows" packs the figures into few lines;
     // "classic" gives each its own line, like a full dashboard.
@@ -3201,7 +3918,7 @@ export const register: Register = on => {
         }
         if (id === 'work' && turn.startedAt !== null) {
           extras.push(
-            <Text key="work" size={sz} color={color('warn')}>
+            <Text key="work" size={sz} weight="bold">
               {ico('work')}Working {seconds(now - turn.startedAt)}{f.work_tool === true && turn.tool !== '' ? ` · ${turn.tool}` : ''}{f.work_count === true ? ` · ${turn.toolCount} tools` : ''}
             </Text>,
           )
@@ -3299,7 +4016,7 @@ export const register: Register = on => {
             flow.push({ key: 'week', text: `Wk ${pct(week.percentUsed)} ${resetText(week.resetsAt).replace('resets in ', '')}`, color: color(claudeLevel(prefs, week.percentUsed)) })
           }
         } else if (id === 'work' && turn.startedAt !== null) {
-          flow.push({ key: 'work', text: `Working ${seconds(now - turn.startedAt)}${turn.tool !== '' ? ` ${turn.tool}` : ''}`, color: color('warn') })
+          flow.push({ key: 'work', text: `Working ${seconds(now - turn.startedAt)}${turn.tool !== '' ? ` ${turn.tool}` : ''}` })
         } else if (id === 'last' && turn.lastSeconds !== null && turn.startedAt === null) {
           flow.push({ key: 'last', text: `Last ${seconds(turn.lastSeconds * 1000)}` })
         } else if (id === 'pc') {
@@ -3321,7 +4038,18 @@ export const register: Register = on => {
       </Box>
     )
     }
-    return drawStrip()
+    const tree = await drawStrip()
+    const scheme = prefs.surface === 'system' ? undefined : SURFACES[prefs.surface]
+    // The strip's buttons in bold text (the Settings and Details panes have their own render hooks).
+    if (scheme === undefined || isBelow) {
+      return prefs.btnBold ? (boldButtons(tree, !isBelow) as typeof tree) : tree
+    }
+    const { Box: Paint } = $.ui.resolve(e)
+    return (
+      <Paint key="gauge-surface" flexDirection="column" backgroundColor={scheme.bg} borderStyle="round" borderColor={scheme.border} paddingX={1}>
+        {restyle(tree, scheme, prefs.btnBold) as RenderChildren}
+      </Paint>
+    )
   })
   }
 }
