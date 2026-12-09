@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Husnexa PC Gauge logo">
+  <rect width="256" height="256" rx="48" fill="#111827"/>
+  <g>
+    <rect x="40" y="40" width="176" height="24" rx="12" fill="#4b5563" fill-opacity="0.55"/>
+    <rect x="40" y="40" width="124" height="24" rx="12" fill="#3b82f6"/>
+    <rect x="40" y="80" width="176" height="24" rx="12" fill="#4b5563" fill-opacity="0.55"/>
+    <rect x="40" y="80" width="82" height="24" rx="12" fill="#f59e0b"/>
+    <rect x="40" y="120" width="176" height="24" rx="12" fill="#4b5563" fill-opacity="0.55"/>
+    <rect x="40" y="120" width="152" height="24" rx="12" fill="#ef4444"/>
+  </g>
+  <path d="M40 188 H88 L104 166 L124 210 L142 178 L152 188 H216" fill="none" stroke="#34d399" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="216" y="238" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" letter-spacing="1" fill="#9ca3af">Husnexa</text>
+</svg>

@@ -1,0 +1,5 @@
+{
+  "name": "husnexa-pc-gauge",
+  "owner": { "name": "M. Husnan (Husnexa)" },
+  "plugins": [{ "name": "husnexa-pc-gauge", "source": "./" }]
+}
