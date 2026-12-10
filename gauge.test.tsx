@@ -752,3 +752,15 @@ test('a saved look is never changed by the new default: someone who saved the ro
   expect(await ui.find({ type: 'Box', key: 'gauge-rows' })).toBeDefined()
   await ui.unmount()
 })
+
+test('the card keeps Context est., Recent and Most used to one line each, so the box does not need scrolling', async ($, on) => {
+  stand($ as never, on as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = (await $.ui.mount({ ...(ABOVE as object), surface: 'desktop' } as never)) as never as {
+    findAll: (q: object) => Promise<Array<{ props?: { wrap?: string }; text?: string }>>
+    unmount: () => Promise<void>
+  }
+  const lines = await ui.findAll({ type: 'Text', text: /Context est\.|Recent:|Most used/ })
+  for (const line of lines) expect(line.props?.wrap, line.text).toBe('truncate-end')
+  await ui.unmount()
+})

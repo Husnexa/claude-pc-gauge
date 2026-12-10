@@ -3827,22 +3827,22 @@ export const register: Register = on => {
         const split = ctxBreak.filter(one => one.tokens > 0).sort((a, b) => b.tokens - a.tokens).slice(0, 8)
         if (split.length > 0) {
           rows.push(
-            <Text key="ctxbreak" size={sz} dimColor>
+            <Text key="ctxbreak" size={sz} dimColor wrap="truncate-end">
               {ico('Context')}Context est. · {split.map(one => `${one.name} ${tokens(one.tokens)}`).join(' · ')}
             </Text>,
           )
         }
         if (f.work_recent === true && recentTurns.length > 0) {
           rows.push(
-            <Text key="recent" size={sz} dimColor>
-              {ico('recent')}Recent: {recentTurns.map(one => `${one.secs}s${one.model !== undefined && one.model !== '' ? ` ${modelLabel(prefs, one.model).replace(/^claude-/, '')}` : ''}${one.cache !== undefined && one.cache !== null ? ` ${pct(one.cache)}` : ''}${one.usd !== null ? ` $${one.usd.toFixed(2)}` : ''}`).join(' · ')}
+            <Text key="recent" size={sz} dimColor wrap="truncate-end">
+              {ico('recent')}Recent: {recentTurns.slice(-4).map(one => `${one.secs}s${one.model !== undefined && one.model !== '' ? ` ${modelLabel(prefs, one.model).replace(/^claude-/, '')}` : ''}${one.cache !== undefined && one.cache !== null ? ` ${pct(one.cache)}` : ''}${one.usd !== null ? ` $${one.usd.toFixed(2)}` : ''}`).join(' · ')}
             </Text>,
           )
         }
         const top = Object.entries(toolTotals).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([name, count]) => `${name} ${count}`)
         if (f.work_toptools === true && top.length > 0) {
           rows.push(
-            <Text key="toptools" size={sz} dimColor>
+            <Text key="toptools" size={sz} dimColor wrap="truncate-end">
               {ico('tools')}Most used: {top.join(', ')}{f.work_failed === true ? ` · ${failedTools} failed tools` : ''}
             </Text>,
           )
