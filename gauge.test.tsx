@@ -11,13 +11,13 @@ const usage = {
 }
 
 const ABOVE = {
-  plugin: 'husnexa-pc-gauge',
+  plugin: 'husnexa-claude-pc-gauge',
   component: 'AbovePrompt',
   props: { hasSurvey: false, view: {} },
 } as never
 
 const HINT = {
-  plugin: 'husnexa-pc-gauge',
+  plugin: 'husnexa-claude-pc-gauge',
   component: 'PromptHint',
   props: { isDraft: false, isWorking: false, hint: '? for shortcuts' },
 } as never
@@ -132,7 +132,7 @@ test('the Details pane shows limits, context and spend', async ($, on) => {
   stand($ as never, on as never)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   const pane = {
-    plugin: 'husnexa-pc-gauge',
+    plugin: 'husnexa-claude-pc-gauge',
     component: 'Pane',
     requestId: 'gauge-details',
     surface: 'desktop',
@@ -202,7 +202,7 @@ test('an invisible hover layer over a whole item is accepted by the desktop surf
     )
   })
   const ui = await $.ui.mount({
-    plugin: 'husnexa-pc-gauge',
+    plugin: 'husnexa-claude-pc-gauge',
     component: 'Pane',
     requestId: 'other',
     surface: 'desktop',
@@ -227,11 +227,11 @@ test('below the message box: one short line with Expand, and Expand opens the wh
   expect(await line.find({ type: 'Button', key: 'move' })).toBeDefined()
   // One row: the compact line, not the rows of the full strip.
   expect(await line.find({ type: 'Text', text: /Last turn|Today:/ })).toBeUndefined()
-  await $.ui.press({ plugin: 'husnexa-pc-gauge', key: 'view' } as never)
+  await $.ui.press({ plugin: 'husnexa-claude-pc-gauge', key: 'view' } as never)
   await line.unmount()
 
   const full = (await $.ui.mount({
-    plugin: 'husnexa-pc-gauge',
+    plugin: 'husnexa-claude-pc-gauge',
     component: 'Pane',
     requestId: 'gauge-full',
     surface: 'desktop',
@@ -285,7 +285,7 @@ test('bar thickness and the use-based colors are options, and they can be turned
 
   // The settings panel offers all three, with a button each.
   const ui = (await $.ui.mount({
-    plugin: 'husnexa-pc-gauge',
+    plugin: 'husnexa-claude-pc-gauge',
     component: 'Pane',
     requestId: 'gauge-settings',
     surface: 'desktop',
@@ -307,7 +307,7 @@ test('the live panel and the Details panel draw with thick bars and colors off',
   await $.command.run({ command: 'gauge', args: 'colors claude off' } as never)
   for (const [id, pattern] of [['gauge-live', /Waiting|CPU|RAM|Top/], ['gauge-details', /Limits|5-hour|Spend|Context/]] as const) {
     const ui = (await $.ui.mount({
-      plugin: 'husnexa-pc-gauge',
+      plugin: 'husnexa-claude-pc-gauge',
       component: 'Pane',
       requestId: id,
       surface: 'desktop',
@@ -333,7 +333,7 @@ test('a look can be saved and restored, and the way back to the start always wor
   expect(await run('undo')).toContain('Undone')
 
   const ui = (await $.ui.mount({
-    plugin: 'husnexa-pc-gauge',
+    plugin: 'husnexa-claude-pc-gauge',
     component: 'Pane',
     requestId: 'gauge-settings',
     surface: 'desktop',
@@ -613,7 +613,7 @@ test('the PC bars of the card can be moved up, down and to the other side, and t
 
   // The Settings panel has the buttons, and a row can be moved by a command.
   expect(await gauge($ as never, 'move today up')).toContain('Moved today up')
-  const settings = (await $.ui.mount({ plugin: 'husnexa-pc-gauge', component: 'Pane', requestId: 'gauge-settings', surface: 'desktop', props: { title: 'Gauge settings', isFocused: true, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} } } as never)) as never as Probe
+  const settings = (await $.ui.mount({ plugin: 'husnexa-claude-pc-gauge', component: 'Pane', requestId: 'gauge-settings', surface: 'desktop', props: { title: 'Gauge settings', isFocused: true, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} } } as never)) as never as Probe
   expect(await settings.find({ type: 'Button', key: 'pcup-cpu' })).toBeDefined()
   expect(await settings.find({ type: 'Button', key: 'pcflip-gpu' })).toBeDefined()
   expect(await settings.find({ type: 'Button', key: 'rowup-today' })).toBeDefined()
@@ -656,7 +656,7 @@ test('the settings panel lists every item with its steps and the on/off buttons'
   stand($ as never, on as never)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   const ui = (await $.ui.mount({
-    plugin: 'husnexa-pc-gauge',
+    plugin: 'husnexa-claude-pc-gauge',
     component: 'Pane',
     requestId: 'gauge-settings',
     surface: 'desktop',

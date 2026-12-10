@@ -1,6 +1,6 @@
-<p align="center"><img src="assets/logo.svg" width="128" alt="Husnexa PC Gauge logo"></p>
+<p align="center"><img src="assets/logo.svg" width="128" alt="Husnexa Claude PC Gauge logo"></p>
 
-# Husnexa PC Gauge
+# Husnexa Claude PC Gauge
 
 A strip beside the Claude Code message box that shows your usage limits, the context window, git state, what Claude is doing right now, and live PC gauges that refresh every second. Every gauge has its own on/off switch, and every number (warning levels, temperatures, bar width, refresh speed) can be changed.
 
@@ -11,7 +11,8 @@ An independent, unofficial mod. It is not made by or affiliated with Anthropic.
 At the prompt of a Claude Code terminal session:
 
 ```
-/plugin install husnexa-pc-gauge --marketplace Husnexa/husnexa-pc-gauge
+/plugin marketplace add Husnexa/claude-pc-gauge
+/plugin install husnexa-claude-pc-gauge@husnexa-claude-pc-gauge
 ```
 
 Answer `y` to add the marketplace, then pick a scope.
@@ -58,4 +59,4 @@ CPU, GPU, GPU TEMP, GPU MEM, RAM and DISK each have their own alert. For each on
 
 ## Updates
 
-Update by hand with `/plugin marketplace update husnexa-pc-gauge`, then restart. To get updates by themselves, open `/plugin`, go to Marketplaces, pick husnexa-pc-gauge and turn on auto-update (it is off by default for marketplaces that are not Anthropic's). A saved look is never changed by an update.
+Update by hand with `/plugin marketplace update husnexa-claude-pc-gauge`, then restart. To get updates by themselves, open `/plugin`, go to Marketplaces, pick husnexa-claude-pc-gauge and turn on auto-update (it is off by default for marketplaces that are not Anthropic's). A saved look is never changed by an update.

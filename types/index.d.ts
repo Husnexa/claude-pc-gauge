@@ -122,7 +122,7 @@ export type Today = { turns: number; tokens: number; usd: number }
 
 declare module 'claude-code' {
   interface PluginState {
-    'husnexa-pc-gauge': {
+    'husnexa-claude-pc-gauge': {
       prefs: Prefs
       pc: Pc | null
       git: GitInfo | null

@@ -1,5 +1,5 @@
 {
-  "name": "husnexa-pc-gauge",
+  "name": "husnexa-claude-pc-gauge",
   "owner": { "name": "M. Husnan (Husnexa)" },
-  "plugins": [{ "name": "husnexa-pc-gauge", "source": "./" }]
+  "plugins": [{ "name": "husnexa-claude-pc-gauge", "source": "./" }]
 }

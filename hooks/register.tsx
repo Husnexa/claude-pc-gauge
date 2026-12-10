@@ -437,27 +437,27 @@ const EMPTY_TURN: TurnInfo = {
 }
 
 const prefsAtom = atom(
-  { plugin: 'husnexa-pc-gauge', key: 'prefs' } as const,
+  { plugin: 'husnexa-claude-pc-gauge', key: 'prefs' } as const,
   DEFAULT_PREFS,
   { shape: 'prefs-10' },
 )
-const pcAtom = atom({ plugin: 'husnexa-pc-gauge', key: 'pc' } as const, null, {
+const pcAtom = atom({ plugin: 'husnexa-claude-pc-gauge', key: 'pc' } as const, null, {
   shape: 'pc-3',
 })
-const gitAtom = atom({ plugin: 'husnexa-pc-gauge', key: 'git' } as const, null, {
+const gitAtom = atom({ plugin: 'husnexa-claude-pc-gauge', key: 'git' } as const, null, {
   shape: 'git-1',
 })
 const turnAtom = atom(
-  { plugin: 'husnexa-pc-gauge', key: 'turn' } as const,
+  { plugin: 'husnexa-claude-pc-gauge', key: 'turn' } as const,
   EMPTY_TURN,
   { shape: 'turn-2' },
 )
 const todayAtom = atom(
-  { plugin: 'husnexa-pc-gauge', key: 'today' } as const,
+  { plugin: 'husnexa-claude-pc-gauge', key: 'today' } as const,
   { turns: 0, tokens: 0, usd: 0 },
   { shape: 'today-1' },
 )
-const tickAtom = atom({ plugin: 'husnexa-pc-gauge', key: 'tick' } as const, 0)
+const tickAtom = atom({ plugin: 'husnexa-claude-pc-gauge', key: 'tick' } as const, 0)
 
 const SETTINGS_PANE = 'gauge-settings'
 const LIVE_PANE = 'gauge-live'
@@ -4080,7 +4080,7 @@ export const register: Register = on => {
     }
 
     return (
-      <Box key="husnexa-pc-gauge" flexDirection="column">
+      <Box key="husnexa-claude-pc-gauge" flexDirection="column">
         {shown.map(id => rowFor(id))}
       </Box>
     )
