@@ -253,6 +253,24 @@ function cleanAlerts(value: unknown, from: number, step: number): Record<string,
   return rules
 }
 
+// The settings gear, drawn as a vector so it is sharp at any size: a thin rounded outline with
+// eight teeth and a ring in the middle, dark on a light badge (it reads on every background).
+function gearSvg(px: number): string {
+  const point = (deg: number, radius: number) => {
+    const angle = ((deg - 90) * Math.PI) / 180
+    return `${(12 + radius * Math.cos(angle)).toFixed(2)} ${(12 + radius * Math.sin(angle)).toFixed(2)}`
+  }
+  let path = ''
+  for (let tooth = 0; tooth < 8; tooth += 1) {
+    const mid = tooth * 45
+    const corners: Array<[number, number]> = [[mid - 14, 7.4], [mid - 9, 10], [mid + 9, 10], [mid + 14, 7.4]]
+    corners.forEach(([deg, radius], index) => {
+      path += `${tooth === 0 && index === 0 ? 'M' : 'L'}${point(deg, radius)}`
+    })
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="#f5f5f5"/><path d="${path}Z" fill="none" stroke="#111" stroke-width="1.9" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="#111" stroke-width="1.9"/></svg>`
+}
+
 const ALERT_ALIASES: Record<string, string> = {
   temp: 'gpu_temp', gputemp: 'gpu_temp', 'gpu-temp': 'gpu_temp',
   mem: 'gpu_mem', gpumem: 'gpu_mem', 'gpu-mem': 'gpu_mem', vram: 'gpu_mem',
@@ -3076,13 +3094,28 @@ export const register: Register = on => {
             onPress={() => setPref($, { place: prefs.place === 'above' ? 'below' : 'above' })}
           />
         )}
-        <Button
-          key="gear"
-          label="⚙"
-          onPress={() => {
-            void $.ui.open({ id: SETTINGS_PANE, title: 'Gauge settings' })
-          }}
-        />
+        {Svg !== undefined && e.surface === 'desktop' ? (
+          <Button
+            key="gear"
+            label="Settings"
+            plain
+            onPress={() => {
+              void $.ui.open({ id: SETTINGS_PANE, title: 'Gauge settings' })
+            }}
+          >
+            <Box key="gear-box" paddingX={1} borderStyle="round" borderDimColor alignItems="center">
+              <Svg key="gear-icon" source={gearSvg(20)} alt="Settings" width={20} height={20} />
+            </Box>
+          </Button>
+        ) : (
+          <Button
+            key="gear"
+            label="⚙"
+            onPress={() => {
+              void $.ui.open({ id: SETTINGS_PANE, title: 'Gauge settings' })
+            }}
+          />
+        )}
       </Box>
     )
 

@@ -25,6 +25,13 @@ const HINT = {
 const memory = new Map<string, unknown>()
 const spy: { runs: string[]; toasts: string[] } = { runs: [], toasts: [] }
 
+// Every drawn Svg of a mounted tree, by its alt text (find only matches type, key and text).
+type SvgFinder = { findAll: (q: object) => Promise<Array<{ props?: { alt?: string; source?: string; width?: number; height?: number } }>> }
+async function svgs($ui: unknown) {
+  return (await ($ui as SvgFinder).findAll({ type: 'Svg' })).map(one => one.props ?? {})
+}
+const hasSvg = async ($ui: unknown, alt: RegExp) => (await svgs($ui)).some(one => alt.test(one.alt ?? ''))
+
 function stand($: never, on: never, options: { keepStore?: boolean; pc?: boolean } = {}) {
   const hook = on as (name: string, fn: (...a: never[]) => unknown) => void
   hook('session.usage', () => ({ value: usage }))
@@ -347,9 +354,9 @@ test('the smooth drawn bar is part of the first look (Card) and can be turned of
   const draw = async () => (await $.ui.mount({ ...(ABOVE as object), surface: 'desktop' } as never)) as never as Mounted
   const hasBar = async () => {
     const ui = await draw()
-    const one = await ui.find({ type: 'Svg', alt: /^Context \d+%/ } as never)
+    const one = await hasSvg(ui, /^Context \d+%/)
     await ui.unmount()
-    return one !== undefined
+    return one
   }
   expect(await hasBar()).toBe(true)
   expect(JSON.stringify(await $.command.run({ command: 'gauge', args: 'barsmooth wide' } as never))).toContain('Use:')
@@ -376,8 +383,8 @@ test('the card layout is a switch: every row is drawn, bars are drawn, and it ca
   expect(await run('layout card')).toContain('card')
   let ui = await draw()
   expect(await ui.find({ type: 'Box', key: 'gauge-card' })).toBeDefined()
-  expect(await ui.find({ type: 'Svg', alt: /^Context \d+%/ } as never)).toBeDefined()
-  expect(await ui.find({ type: 'Svg', alt: /^5-hour/ } as never)).toBeDefined()
+  expect(await hasSvg(ui, /^Context \d+%/)).toBe(true)
+  expect(await hasSvg(ui, /^5-hour/)).toBe(true)
   expect(await ui.find({ type: 'Button', key: 'view' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'gear' })).toBeDefined()
   await ui.unmount()
@@ -473,7 +480,7 @@ test('on a Dark or Light background the header buttons are drawn in the backgrou
   for (const [name, btn] of [['dark', '#2e3036'], ['light', '#e5e7eb'], ['plum', '#3d1a30']] as const) {
     await run(`surface ${name}`)
     const ui = await draw()
-    for (const key of ['copy', 'details', 'view', 'move', 'gear']) {
+    for (const key of ['copy', 'details', 'view', 'move']) {
       const one = await ui.find({ type: 'Button', key })
       expect(one, `${name} ${key}`).toBeDefined()
       expect(one?.props?.plain, `${name} ${key} plain`).toBe(true)
@@ -661,27 +668,34 @@ test('the settings panel lists every item with its steps and the on/off buttons'
   await ui.unmount()
 })
 
-test('the settings gear is a bigger, bold button without a word, on every look', async ($, on) => {
+test('the settings gear is the drawn gear icon, medium size, with no word, on every look', async ($, on) => {
   stand($ as never, on as never)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   const run = async (args: string) => JSON.stringify(await $.command.run({ command: 'gauge', args } as never))
+  type Node = { props?: Record<string, unknown>; children?: Node[] }
   for (const surface of ['system', 'dark', 'light']) {
     await run(`surface ${surface}`)
     const ui = (await $.ui.mount({ ...(ABOVE as object), surface: 'desktop' } as never)) as never as {
-      find: (q: object) => Promise<{ props?: Record<string, unknown>; children?: Array<{ props?: Record<string, unknown>; children?: Array<{ props?: Record<string, unknown> }> }> } | undefined>
+      find: (q: object) => Promise<Node | undefined>
       unmount: () => Promise<void>
     }
     const gear = await ui.find({ type: 'Button', key: 'gear' })
     expect(gear, surface).toBeDefined()
-    expect(gear?.props?.label ?? '⚙', surface).not.toContain('Settings')
-    const box = gear?.children?.[0]
-    expect(box?.props?.paddingX, `${surface} padding`).toBe(2)
-    expect(box?.children?.[0]?.props?.size, `${surface} size`).toBe('body')
-    expect(box?.children?.[0]?.props?.weight, `${surface} bold`).toBe('bold')
+    const icon = (await svgs(ui)).find(one => one.alt === 'Settings')
+    expect(icon, `${surface} icon`).toBeDefined()
+    expect(icon?.width, `${surface} width`).toBe(20)
+    expect(icon?.height, `${surface} height`).toBe(20)
+    expect(await ui.find({ type: 'Text', text: /Settings/ })).toBeUndefined()
     await ui.unmount()
   }
+  // Where no drawing is possible the gear stays a bigger bold text glyph.
+  const plain = (await $.ui.mount({ ...(ABOVE as object), surface: 'terminal' } as never)) as never as {
+    find: (q: object) => Promise<Node | undefined>
+    unmount: () => Promise<void>
+  }
+  expect((await plain.find({ type: 'Button', key: 'gear' }))?.props?.label ?? '⚙').toBe('⚙')
+  await plain.unmount()
 })
-
 test('an alert beeps the number of times set for its step, and the pop-up and beeps can be off', async ($, on) => {
   stand($ as never, on as never)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
