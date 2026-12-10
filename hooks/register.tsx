@@ -148,8 +148,8 @@ type SurfaceColors = { bg: string; fg: string; dim: string; border: string; btn:
 
 // Gives every piece of text without a color of its own the surface's text color
 // (and its dim one for dim text), so nothing is dark on dark or light on light.
-const restyle = (node: unknown, scheme: SurfaceColors, bold: boolean): unknown => {
-  if (Array.isArray(node)) return node.map(one => restyle(one, scheme, bold))
+const restyle = (node: unknown, scheme: SurfaceColors, bold: boolean, boxed: boolean): unknown => {
+  if (Array.isArray(node)) return node.map(one => restyle(one, scheme, bold, boxed))
   if (node === null || typeof node !== 'object') return node
   const el = node as { type?: string; props?: Record<string, string | number | boolean>; children?: unknown[] }
   if (el.type === 'Svg' || el.type === 'Image') return node
@@ -162,7 +162,7 @@ const restyle = (node: unknown, scheme: SurfaceColors, bold: boolean): unknown =
       children: [
         {
           type: 'Box',
-          props: { paddingX: label.trim() === '⚙' ? 2 : 1, backgroundColor: scheme.btn, borderStyle: 'round', borderColor: scheme.border },
+          props: { paddingX: 1, backgroundColor: scheme.btn, ...(boxed ? { borderStyle: 'round', borderColor: scheme.border } : {}) },
           children: [{ type: 'Text', props: { color: scheme.fg, ...(bold ? { weight: 'bold' } : {}), ...(label.trim() === '⚙' ? { size: 'body' } : {}) }, children: [label] }],
         },
       ],
@@ -177,7 +177,7 @@ const restyle = (node: unknown, scheme: SurfaceColors, bold: boolean): unknown =
     }
     next.props = props
   }
-  if (Array.isArray(el.children)) next.children = el.children.map(one => restyle(one, scheme, bold))
+  if (Array.isArray(el.children)) next.children = el.children.map(one => restyle(one, scheme, bold, boxed))
   return next
 }
 
@@ -316,7 +316,7 @@ const boldButtons = (node: unknown, isBoxed: boolean): unknown => {
     return {
       ...el,
       props: { ...el.props, plain: true },
-      children: [isBoxed ? { type: 'Box', props: { paddingX: isGear ? 2 : 1, borderStyle: 'round', borderDimColor: true }, children: [text] } : text],
+      children: [isBoxed ? { type: 'Box', props: { paddingX: 1, borderStyle: 'round', borderDimColor: true }, children: [text] } : { type: 'Box', props: { paddingX: 1 }, children: [text] }],
     }
   }
   return Array.isArray(el.children) ? { ...el, children: el.children.map(one => boldButtons(one, isBoxed)) } : node
@@ -389,6 +389,7 @@ const DEFAULT_PREFS: Prefs = {
   barThick: 'normal',
   surface: 'system',
   btnBold: true,
+  btnBox: false,
   pcLayout: { left: ['cpu', 'ram', 'disk'], right: ['gpu', 'gpu_temp', 'gpu_mem'] },
   alerts: defaultAlerts(),
   barSmooth: 'medium',
@@ -798,6 +799,7 @@ const cleanPrefs = (value: unknown): Prefs => {
     barThick: given.barThick === 'thick' || given.barThick === 'heavy' ? given.barThick : 'normal',
     surface: given.surface === 'system' || has(SURFACES, given.surface) ? (given.surface as string) : 'system',
     btnBold: given.btnBold !== false,
+    btnBox: given.btnBox === true,
     pcLayout: cleanPcLayout(given.pcLayout),
     alerts: cleanAlerts(given.alerts, inRange(given.beepFrom, 30, 95, 50), inRange(given.beepStep, 1, 20, 5)),
     barSmooth: given.barSmooth === 'slim' || given.barSmooth === 'medium' || given.barSmooth === 'thick' ? given.barSmooth : isFresh ? 'medium' : 'off',
@@ -1919,6 +1921,10 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
       return SURFACE_ORDER.includes(first)
         ? done({ ...prefs, surface: first }, `Background: ${first}.`)
         : `Use: /gauge surface ${SURFACE_ORDER.join('|')}`
+    case 'btnbox':
+      return first === 'on' || first === 'off'
+        ? done({ ...prefs, btnBox: first === 'on' }, `Boxes around the buttons: ${first}. (Off keeps the strip short, so it fits.)`)
+        : 'Use: /gauge btnbox on|off'
     case 'btnbold':
       return first === 'on' || first === 'off'
         ? done({ ...prefs, btnBold: first === 'on' }, `Bold button text: ${first}.`)
@@ -2575,7 +2581,8 @@ export const register: Register = on => {
           <Button key="bg-light" label={`${prefs.surface === 'light' ? '● ' : ''}Light`} onPress={() => setPref($, { surface: 'light' })} />
           <Button key="bg-system" label={`${prefs.surface === 'system' ? '● ' : ''}System (follow the app)`} onPress={() => setPref($, { surface: 'system' })} />
           <Button key="bg-dark" label={`${prefs.surface === 'dark' ? '● ' : ''}Dark`} onPress={() => setPref($, { surface: 'dark' })} />
-          <Button key="btn-bold" label={` Bold button text`} onPress={() => setPref($, { btnBold: !prefs.btnBold })} />
+          <Button key="btn-bold" label={`${mark(prefs.btnBold)} Bold button text`} onPress={() => setPref($, { btnBold: !prefs.btnBold })} />
+          <Button key="btn-box" label={`${mark(prefs.btnBox)} Boxes around buttons`} onPress={() => setPref($, { btnBox: !prefs.btnBox })} />
           <Button
             key="bg-more"
             label={`More colors: ${['paper', 'midnight', 'forest', 'sunset', 'plum'].includes(prefs.surface) ? `● ${SURFACES[prefs.surface]?.label ?? ''}` : 'Paper, Midnight, Forest, Sunset, Plum'}`}
@@ -3103,8 +3110,8 @@ export const register: Register = on => {
               void $.ui.open({ id: SETTINGS_PANE, title: 'Gauge settings' })
             }}
           >
-            <Box key="gear-box" paddingX={1} borderStyle="round" borderDimColor alignItems="center">
-              <Svg key="gear-icon" source={gearSvg(20)} alt="Settings" width={20} height={20} />
+            <Box key="gear-box" paddingX={1} alignItems="center" {...(prefs.btnBox ? { borderStyle: 'round', borderDimColor: true } : {})}>
+              <Svg key="gear-icon" source={gearSvg(18)} alt="Settings" width={18} height={18} />
             </Box>
           </Button>
         ) : (
@@ -4082,12 +4089,12 @@ export const register: Register = on => {
     const scheme = prefs.surface === 'system' ? undefined : SURFACES[prefs.surface]
     // The strip's buttons in bold text (the Settings and Details panes have their own render hooks).
     if (scheme === undefined || isBelow) {
-      return prefs.btnBold ? (boldButtons(tree, !isBelow) as typeof tree) : tree
+      return prefs.btnBold ? (boldButtons(tree, !isBelow && prefs.btnBox) as typeof tree) : tree
     }
     const { Box: Paint } = $.ui.resolve(e)
     return (
       <Paint key="gauge-surface" flexDirection="column" backgroundColor={scheme.bg} borderStyle="round" borderColor={scheme.border} paddingX={1}>
-        {restyle(tree, scheme, prefs.btnBold) as RenderChildren}
+        {restyle(tree, scheme, prefs.btnBold, prefs.btnBox) as RenderChildren}
       </Paint>
     )
   })

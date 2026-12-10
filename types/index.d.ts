@@ -18,6 +18,7 @@ export type Prefs = {
   surface: string
   alerts: Record<string, { on: boolean; popup: boolean; beep: boolean; steps: Array<{ at: number; beeps: number }> }>
   btnBold: boolean
+  btnBox: boolean
   pcLayout: { left: string[]; right: string[] }
   barSmooth: 'off' | 'slim' | 'medium' | 'thick'
   colorPc: boolean

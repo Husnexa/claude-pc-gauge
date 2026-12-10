@@ -683,8 +683,8 @@ test('the settings gear is the drawn gear icon, medium size, with no word, on ev
     expect(gear, surface).toBeDefined()
     const icon = (await svgs(ui)).find(one => one.alt === 'Settings')
     expect(icon, `${surface} icon`).toBeDefined()
-    expect(icon?.width, `${surface} width`).toBe(20)
-    expect(icon?.height, `${surface} height`).toBe(20)
+    expect(icon?.width, `${surface} width`).toBe(18)
+    expect(icon?.height, `${surface} height`).toBe(18)
     expect(await ui.find({ type: 'Text', text: /Settings/ })).toBeUndefined()
     await ui.unmount()
   }
@@ -763,4 +763,29 @@ test('the card keeps Context est., Recent and Most used to one line each, so the
   const lines = await ui.findAll({ type: 'Text', text: /Context est\.|Recent:|Most used/ })
   for (const line of lines) expect(line.props?.wrap, line.text).toBe('truncate-end')
   await ui.unmount()
+})
+
+test('the header buttons have no border box by default (so the strip stays short), and the boxes can be turned on', async ($, on) => {
+  stand($ as never, on as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const run = async (args: string) => JSON.stringify(await $.command.run({ command: 'gauge', args } as never))
+  type Found = { props?: Record<string, unknown>; children?: Array<{ props?: Record<string, unknown> }> }
+  const boxOf = async (surface: string) => {
+    await run(`surface ${surface}`)
+    const ui = (await $.ui.mount({ ...(ABOVE as object), surface: 'desktop' } as never)) as never as {
+      find: (q: object) => Promise<Found | undefined>
+      unmount: () => Promise<void>
+    }
+    const box = (await ui.find({ type: 'Button', key: 'details' }))?.children?.[0]?.props
+    await ui.unmount()
+    return box
+  }
+  for (const surface of ['system', 'dark', 'light']) {
+    expect((await boxOf(surface))?.borderStyle, `${surface} default`).toBeUndefined()
+  }
+  expect(await run('btnbox on')).toContain('on')
+  for (const surface of ['system', 'dark', 'light']) {
+    expect((await boxOf(surface))?.borderStyle, `${surface} boxed`).toBe('round')
+  }
+  expect(await run('btnbox maybe')).toContain('Use:')
 })

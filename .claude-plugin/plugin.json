@@ -1,6 +1,6 @@
 {
   "name": "husnexa-pc-gauge",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "A strip beside the Claude Code message box: usage limits, context, git, a work timer and live PC gauges (CPU, GPU, RAM, disks, network, battery, temperatures). Every gauge has its own on/off switch and editable values.",
   "author": { "name": "M. Husnan (Husnexa)" },
   "license": "MIT",
