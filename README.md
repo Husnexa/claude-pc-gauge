@@ -49,6 +49,10 @@ It reads Windows performance counters and `nvidia-smi` as a normal user, with no
 
 Nothing leaves your PC. The mod makes no web requests. Settings and daily network totals are kept in Claude Code's own plugin folder as plain text.
 
+## Support
+
+Questions, problems or ideas: email **[support@husnexa.pk](mailto:support@husnexa.pk)** or [open an issue](https://github.com/Husnexa/claude-pc-gauge/issues).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
