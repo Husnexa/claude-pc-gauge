@@ -6,6 +6,8 @@ A strip beside the Claude Code message box that shows your usage limits, the con
 
 An independent, unofficial mod. It is not made by or affiliated with Anthropic.
 
+<img src="assets/demo.gif" alt="Claude PC Gauge demo" width="860">
+
 ## Install
 
 At the prompt of a Claude Code terminal session:
