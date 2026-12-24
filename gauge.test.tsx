@@ -1,11 +1,11 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 const usage = {
   rateLimits: [
     { kind: 'five_hour', percentUsed: 5, resetsAt: '2030-01-01T00:00:00Z' },
     { kind: 'seven_day', percentUsed: 1, resetsAt: '2030-01-02T00:00:00Z' },
   ],
-  context: { percent: 21, used: 206000, max: 1000000 },
+  context: { percent: 21, tokens: 206000, window: 1000000 },
   cost: { usd: 0.45 },
   startedAt: 0,
 }
@@ -52,14 +52,18 @@ function stand($: never, on: never, options: { keepStore?: boolean; pc?: boolean
   hook('process.hookEnv', () => ({ value: {} }))
   memory.clear()
   if (options.keepStore === true) {
-    hook('store.get', (_: never, e: never) => ({ value: memory.get((e as { key: string }).key) }))
+    hook('store.get', (_: never, e: never) => {
+      const { key, isVersioned } = e as { key: string; isVersioned?: boolean }
+      const value = memory.get(key)
+      return isVersioned === true ? { value, version: value === undefined ? 0 : 1 } : { value }
+    })
     hook('store.set', (_: never, e: never) => {
       memory.set((e as { key: string }).key, (e as { value: unknown }).value)
-      return { value: undefined }
+      return { value: 'ifVersion' in (e as object) ? { isSet: true, version: 1 } : undefined }
     })
   } else {
-    hook('store.get', () => ({ value: undefined }))
-    hook('store.set', () => ({ value: undefined }))
+    hook('store.get', (_: never, e: never) => ((e as { isVersioned?: boolean }).isVersioned === true ? { value: undefined, version: 0 } : { value: undefined }))
+    hook('store.set', () => ({ value: { isSet: true, version: 1 } }))
   }
   if (options.pc === true) {
     // Fake PC readers: one line of Windows counters and one line from the graphics card.
@@ -788,4 +792,474 @@ test('the header buttons have no border box by default (so the strip stays short
     expect((await boxOf(surface))?.borderStyle, `${surface} boxed`).toBe('round')
   }
   expect(await run('btnbox maybe')).toContain('Use:')
+})
+// ------------------------------------------------ the fixes after the full review
+// A world with a clock that moves, a store like the real one, and the shared folder in memory.
+
+type FakeFile = { text: string; version: number; mtimeMs: number }
+type World = {
+  clock: { now: () => number; advance: (ms: number) => Promise<void>; settle: () => Promise<void> }
+  files: Map<string, FakeFile>
+  spawned: string[]
+  runs: string[]
+  toasts: Array<string | undefined>
+  gpu: { temp: number; isSilent: boolean }
+  store: Map<string, { value: unknown; version: number }>
+  beforeSet?: (key: string) => void
+  put: (name: string, value: object) => void
+  live: () => Record<string, unknown>
+}
+const START = Date.parse('2026-12-24T10:00:00')
+const FOLDER = 'C:/data'
+
+function world(on: never, options: { prefs?: object; days?: object; usage?: object; platform?: string; share?: boolean; noMain?: boolean; start?: number } = {}): World {
+  const hook = on as (name: string, fn: (...a: never[]) => unknown) => void
+  const clock = mock.clock(on, { now: options.start ?? START })
+  // The store every open chat shares: a write that names an old version is refused.
+  const store = new Map<string, { value: unknown; version: number }>()
+  for (const key of ['prefs', 'days', 'usage'] as const) if (options[key] !== undefined) store.set(key, { value: options[key], version: 1 })
+  hook('store.get', (_: never, e: never) => {
+    const { key, isVersioned } = e as { key: string; isVersioned?: boolean }
+    const held = store.get(key)
+    return isVersioned === true ? { value: held?.value, version: held?.version ?? 0 } : { value: held?.value }
+  })
+  hook('store.set', (_: never, e: never) => {
+    const { key, value, ifVersion } = e as { key: string; value: unknown; ifVersion?: number }
+    w.beforeSet?.(key)
+    const held = store.get(key)?.version ?? 0
+    if (ifVersion !== undefined && ifVersion !== held) return { value: { isSet: false, version: held } }
+    store.set(key, { value: JSON.parse(JSON.stringify(value)), version: held + 1 })
+    return { value: ifVersion === undefined ? undefined : { isSet: true, version: held + 1 } }
+  })
+  const files = new Map<string, FakeFile>()
+  let version = 0
+  const w: World = {
+    clock: clock as never,
+    files,
+    spawned: [],
+    runs: [],
+    toasts: [],
+    gpu: { temp: 40, isSilent: false },
+    store,
+    put: (name, value) => {
+      version += 1
+      files.set(`${FOLDER}/${name}`, { text: JSON.stringify(value), version, mtimeMs: clock.now() })
+    },
+    live: () => JSON.parse(files.get(`${FOLDER}/live.json`)?.text ?? '{}') as Record<string, unknown>,
+  }
+  const pathOf = (e: never) => (e as { path: string }).path.replace(/\\/g, '/').replace(/^.*C:\/data/, FOLDER)
+  hook('session.usage', () => ({ value: usage }))
+  hook('session.cwd', () => ({ value: 'C:/work/project' }))
+  hook('session.info', () => ({ value: { platform: options.platform ?? 'windows' } }))
+  hook('command.register', () => ({ value: { command: 'gauge' } }))
+  hook('agent.list', () => ({ value: [] }))
+  hook('session.start', (_: never, e: never) => ({ cwd: (e as { cwd: string }).cwd }))
+  hook('session.end', (_: never, e: never) => ({ sessionId: (e as { sessionId: string }).sessionId }))
+  hook('prompt.submit', (_: never, e: never) => ({ text: (e as { text: string }).text }))
+  hook('turn.start', (_: never, e: never) => ({ turnId: (e as { turnId: string }).turnId }))
+  hook('turn.complete', () => ({ text: '' }))
+  hook('tool.call', () => ({ result: {} }))
+  hook('process.hookEnv', () => ({ value: options.share === false ? {} : { CLAUDE_PLUGIN_DATA: FOLDER } }))
+  hook('ui.toast', (_: never, e: never) => {
+    w.toasts.push((e as { text?: string }).text)
+    return { value: undefined }
+  })
+  hook('process.run', (_: never, e: never) => {
+    w.runs.push((e as { argv: string[] }).argv.join(' '))
+    return { value: { exitCode: 1, stdout: '', stderr: '' } }
+  })
+  hook('fs.stat', (_: never, e: never) => {
+    const file = files.get(pathOf(e))
+    if (file === undefined) throw new Error('fs.stat failed: ENOENT')
+    return { value: { kind: 'file', size: file.text.length, mtimeMs: file.mtimeMs, isLink: false, version: file.version } }
+  })
+  hook('fs.read', (_: never, e: never) => {
+    const file = files.get(pathOf(e))
+    if (file === undefined) throw new Error('fs.read failed: ENOENT')
+    return { value: file.text }
+  })
+  hook('fs.write', (_: never, e: never) => {
+    const { text, ifVersion } = e as { text: string; ifVersion?: number }
+    const held = files.get(pathOf(e))?.version ?? 0
+    if (ifVersion !== undefined && ifVersion !== held) return { value: { isSet: false, version: held } }
+    version += 1
+    files.set(pathOf(e), { text, version, mtimeMs: clock.now() })
+    return { value: ifVersion === undefined ? undefined : { isSet: true, version } }
+  })
+  // The PC's readers: a line a second for as long as they are wanted.
+  hook('process.spawn', async function* (_: never, e: never) {
+    const argv = (e as { argv: string[] }).argv
+    const script = argv.join(' ')
+    const kind = argv[0] === 'nvidia-smi' ? 'gpu' : script.includes('GetSystemTimes') ? 'fast' : script.includes('GPU Engine') ? 'extra' : 'main'
+    w.spawned.push(kind)
+    if (kind === 'main' && options.noMain === true) return { value: { exitCode: 1 } } as never
+    while (true) {
+      const line =
+        kind === 'gpu'
+          ? `0, Test GPU, 12, ${w.gpu.temp}, 400, 8000, 50, 1500`
+          : kind === 'fast'
+            ? '{"cpu":9}'
+            : kind === 'extra'
+              ? '{"gpu":3,"cpu":[{"n":"app","v":5}],"mem":[],"disk":[],"npu":0,"gapps":[]}'
+              : JSON.stringify({ cpu: 7, ramTotalMb: 32000, ramAvailMb: 12000, disks: [], nets: [{ name: 'lan', down: 600, up: 400 }] })
+      if (!(kind === 'gpu' && w.gpu.isSilent)) yield { stream: 'stdout', text: `${line}\n` } as never
+      await clock.sleep(1_000)
+    }
+  } as never)
+  return w
+}
+
+const begin = async ($: never, w: World) => {
+  await ($ as unknown as { session: { start: (e: object) => Promise<unknown> } }).session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await w.clock.settle()
+}
+const seconds = async (w: World, count: number) => {
+  for (let i = 0; i < count; i += 1) await w.clock.advance(1_000)
+}
+const strip = async ($: never, find: object, surface = 'desktop') => {
+  const ui = (await ($ as unknown as { ui: { mount: (t: object) => Promise<unknown> } }).ui.mount({ ...(ABOVE as object), surface })) as {
+    findAll: (q: object) => Promise<Array<{ text?: string }>>
+    unmount: () => Promise<void>
+  }
+  const found = await ui.findAll(find)
+  await ui.unmount()
+  return found.map(one => one.text ?? '')
+}
+const has = async ($: never, text: RegExp) => (await strip($, { type: 'Text', text })).length > 0
+const say = async ($: never, args: string) =>
+  JSON.stringify(await ($ as unknown as { command: { run: (e: object) => Promise<unknown> } }).command.run({ command: 'gauge', args }))
+const beepRuns = (w: World) => w.runs.filter(one => one.includes('$times='))
+
+test('one chat reads the PC and shares it; the first one starts one set of readers', async ($, on) => {
+  const w = world(on as never)
+  await begin($ as never, w)
+  await seconds(w, 6)
+  expect(w.spawned.filter(one => one === 'main').length).toBe(1)
+  expect(w.spawned.filter(one => one === 'gpu').length).toBe(1)
+  const live = w.live()
+  expect(typeof live.owner).toBe('string')
+  expect((live.core as { cpu: number }).cpu).toBe(7)
+  expect(w.clock.now() - (live.at as number)).toBeLessThan(2_000)
+})
+
+test('while another chat reads the PC this one starts no reader, shows its readings, and takes over when it is gone', async ($, on) => {
+  const w = world(on as never)
+  const other = () =>
+    w.put('live.json', {
+      owner: 'another chat', at: w.clock.now(), core: { cpu: 41, ramTotalMb: 32000, ramAvailMb: 8000, disks: [], nets: [] }, coreAt: w.clock.now(),
+      fastCpu: 41, fastAt: w.clock.now(), gpus: [{ index: 0, at: w.clock.now(), name: 'X', load: 33, tempC: 45 }], extra: {}, extraAt: w.clock.now(), extraEvery: 5,
+      used: { today: 1, week: 1, month: 1 }, cpuHistory: [], gpuHistory: [], heat: null,
+    })
+  other()
+  await begin($ as never, w)
+  for (let i = 0; i < 5; i += 1) {
+    other()
+    await seconds(w, 1)
+  }
+  expect(w.spawned).toEqual([])
+  expect(await has($ as never, /41%/), 'its CPU reading is shown').toBe(true)
+  await seconds(w, 5)
+  expect(w.spawned, 'not before its time is up').toEqual([])
+  await seconds(w, 4)
+  expect(w.spawned).toContain('main')
+  expect(w.live().owner).not.toBe('another chat')
+})
+
+test('a reader whose place was taken stops, so two never read for long', async ($, on) => {
+  const w = world(on as never)
+  await begin($ as never, w)
+  await seconds(w, 3)
+  const count = w.spawned.length
+  for (let i = 0; i < 40; i += 1) {
+    w.put('live.json', { owner: 'another chat', at: w.clock.now(), core: { cpu: 55 }, coreAt: w.clock.now(), gpus: [], extraEvery: 5 })
+    await seconds(w, 1)
+  }
+  expect(w.spawned.length, 'nothing is started again').toBe(count)
+  expect(w.live().owner).toBe('another chat')
+})
+
+test('the hover list of busy apps is there within a second', async ($, on) => {
+  const w = world(on as never)
+  await begin($ as never, w)
+  await seconds(w, 1)
+  expect(w.spawned.filter(one => one === 'extra').length).toBe(1)
+  const ui = await $.ui.mount({ ...(ABOVE as object), surface: 'desktop' } as never)
+  expect(await hasSvg(ui, /^Apps using the most CPU/)).toBe(true)
+})
+
+test('on macOS and Linux no reader is started, and the strip says why', async ($, on) => {
+  const w = world(on as never, { platform: 'macos' })
+  await begin($ as never, w)
+  await seconds(w, 30)
+  expect(w.spawned).toEqual([])
+  expect(await has($ as never, /work on Windows only/)).toBe(true)
+})
+
+test('a run nobody sees starts no reader until the strip is drawn', async ($, on) => {
+  const w = world(on as never)
+  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+  await seconds(w, 10)
+  expect(w.spawned).toEqual([])
+  await strip($ as never, { type: 'Text' })
+  await seconds(w, 2)
+  expect(w.spawned).toContain('main')
+})
+
+test('without the Windows counters the CPU and the graphics card still show and still alert', async ($, on) => {
+  const w = world(on as never, { noMain: true })
+  await begin($ as never, w)
+  w.gpu.temp = 52
+  await seconds(w, 4)
+  expect(await has($ as never, /9%/)).toBe(true)
+  expect(await has($ as never, /52°C/)).toBe(true)
+  expect(w.toasts).toContain('GPU is 52°C')
+})
+
+test('an alert comes once for a step, also after the reader was silent for a while', async ($, on) => {
+  const w = world(on as never)
+  await begin($ as never, w)
+  w.gpu.temp = 71
+  await seconds(w, 5)
+  expect(w.toasts.filter(one => one === 'GPU is 71°C').length).toBe(1)
+  expect(beepRuns(w).length).toBe(1)
+  w.gpu.isSilent = true
+  await seconds(w, 20)
+  w.gpu.isSilent = false
+  await seconds(w, 15)
+  expect(w.toasts.filter(one => one === 'GPU is 71°C').length).toBe(1)
+  expect(beepRuns(w).length).toBe(1)
+  // It cools and heats again: that is news.
+  w.gpu.temp = 45
+  await seconds(w, 12)
+  w.gpu.temp = 71
+  await seconds(w, 5)
+  expect(beepRuns(w).length).toBe(2)
+})
+
+test('a chat that only follows shows the pop-up but leaves the beep to the one that reads', async ($, on) => {
+  const w = world(on as never)
+  await begin($ as never, w)
+  for (let i = 0; i < 4; i += 1) {
+    w.put('live.json', { owner: 'another chat', at: w.clock.now(), core: { cpu: 5 }, coreAt: w.clock.now(), gpus: [{ index: 0, at: w.clock.now(), name: 'X', load: 5, tempC: 63 }], extraEvery: 5 })
+    await seconds(w, 1)
+  }
+  expect(w.toasts).toContain('GPU is 63°C')
+  expect(beepRuns(w)).toEqual([])
+})
+
+test('the work timer runs with a model turn only, and a prompt typed meanwhile does not reset it', async ($, on) => {
+  const w = world(on as never)
+  await begin($ as never, w)
+  await $.prompt.submit({ text: '/cost', command: { name: 'cost', args: '' }, wait: false } as never)
+  await seconds(w, 3)
+  expect(await has($ as never, /Working/)).toBe(false)
+  await $.prompt.submit({ text: 'hello', wait: false } as never)
+  await $.turn.start({ text: 'hello', turnId: 't1' } as never)
+  await seconds(w, 5)
+  await $.prompt.submit({ text: 'and this', wait: false, turnId: 't1' } as never)
+  await $.turn.start({ text: 'x', turnId: 'helper', agentId: 'a1' } as never)
+  await seconds(w, 2)
+  expect(await has($ as never, /Working 7s/)).toBe(true)
+  expect(await has($ as never, /2 prompts/)).toBe(true)
+  await $.turn.complete({ answer: '', durationMs: 7000, isAborted: false, turnId: 't1', reason: 'answer' } as never)
+  expect(await has($ as never, /Working/)).toBe(false)
+  expect(await has($ as never, /Last turn 7s/)).toBe(true)
+})
+
+test("a helper agent's tools are not counted, and /clear starts the counts over", async ($, on) => {
+  const w = world(on as never)
+  await begin($ as never, w)
+  await $.session.end({ reason: 'clear', sessionId: 's0', resume: { id: 's0' } } as never)
+  await $.tool.call({ tool: 'Bash', command: 'ls' } as never)
+  expect(await has($ as never, /Most used: Bash 1/)).toBe(true)
+  await $.turn.complete({ answer: '', durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer' } as never)
+  expect(await has($ as never, /Recent/)).toBe(true)
+  await $.session.end({ reason: 'clear', sessionId: 's', resume: { id: 's' } } as never)
+  await w.clock.settle()
+  expect(await has($ as never, /Most used/)).toBe(false)
+  expect(await has($ as never, /Recent/)).toBe(false)
+})
+
+test('Recent shows the newest turns', async ($, on) => {
+  const w = world(on as never)
+  await begin($ as never, w)
+  for (let i = 1; i <= 5; i += 1) await $.turn.complete({ answer: '', durationMs: i * 1000, isAborted: false, turnId: `t${i}`, reason: 'answer' } as never)
+  const text = (await strip($ as never, { type: 'Text', text: /Recent/ })).join(' ')
+  expect(text).toContain('5s')
+  expect(text).not.toContain(' 1s')
+})
+
+test('every word of a command reads the same in capitals', async ($, on) => {
+  const w = world(on as never)
+  await begin($ as never, w)
+  expect(await say($ as never, 'ON CLOCK')).toContain('clock is on')
+  expect(await say($ as never, 'features')).toContain('  on   clock ')
+  expect(await say($ as never, 'HIDE pc')).toContain('pc is hidden')
+  expect(await say($ as never, 'WARN 60')).toContain('warn 60%')
+  expect(await say($ as never, 'Alert CPU ON')).toContain('CPU: watched')
+  expect(await say($ as never, 'temps 90 60')).toContain('must not be above')
+  expect(await say($ as never, 'temps 60 90')).toContain('60°C and 90°C')
+  for (const word of ['card', 'barsmooth', 'barthick', 'surface', 'btnbox', 'btnbold', 'pcbar', 'heavyline', 'preset default']) {
+    expect(await say($ as never, 'help'), word).toContain(word)
+  }
+})
+
+test('the step buttons never make a step vanish, and the two hot levels keep their order', async ($, on) => {
+  const w = world(on as never)
+  await begin($ as never, w)
+  await say($ as never, 'alert cpu steps 50:1 55:2 120:3')
+  await say($ as never, 'temps 80 85')
+  const ui = (await $.ui.mount({ plugin: 'husnexa-claude-pc-gauge', component: 'Pane', requestId: 'gauge-settings', surface: 'desktop', props: {} } as never)) as never as {
+    press: (q: object) => Promise<unknown>
+    unmount: () => Promise<void>
+  }
+  await ui.press({ key: 'al-at-plus-cpu-0' })
+  await w.clock.settle()
+  expect(await say($ as never, 'alert cpu')).toContain('55% = 2 beeps, 60% = 1 beep, 120% = 3 beeps')
+  await ui.press({ key: 'al-add-cpu' })
+  await w.clock.settle()
+  expect(await say($ as never, 'alert cpu')).toContain('119% = 2 beeps, 120% = 3 beeps')
+  await ui.press({ key: 'tempWarn-plus' })
+  await ui.press({ key: 'tempWarn-plus' })
+  await w.clock.settle()
+  await ui.unmount()
+  expect(await strip($ as never, { type: 'Text', text: /never/ })).toEqual([])
+  expect(await say($ as never, 'temps 90 91')).toContain('90°C and 91°C')
+})
+
+test('a setting saved by another chat is kept, and shows here too', async ($, on) => {
+  const w = world(on as never)
+  await begin($ as never, w)
+  await say($ as never, 'theme forest')
+  const stored = () => w.store.get('prefs')?.value as { theme: string; warn: number; features: Record<string, boolean> }
+  const others = (change: object) => {
+    const held = w.store.get('prefs')
+    w.store.set('prefs', { value: { ...stored(), ...change }, version: (held?.version ?? 0) + 1 })
+  }
+  // Another chat saves in the very moment this one does.
+  w.beforeSet = key => {
+    if (key !== 'prefs') return
+    w.beforeSet = undefined
+    others({ warn: 61, features: { ...stored().features, clock: true } })
+  }
+  await say($ as never, 'on battery')
+  expect(stored().warn).toBe(61)
+  expect(stored().theme).toBe('forest')
+  expect(stored().features.clock).toBe(true)
+  expect(stored().features.battery).toBe(true)
+  others({ warn: 62 })
+  await seconds(w, 6)
+  expect(await say($ as never, 'features')).toContain('  on   clock ')
+  await say($ as never, 'off battery')
+  expect(stored().warn, 'their newer value stays').toBe(62)
+})
+
+test('two chats add to the same day', async ($, on) => {
+  const w = world(on as never, { days: { '2026-12-24': { turns: 4, tokens: 1000, usd: 0.5 } } })
+  await begin($ as never, w)
+  w.beforeSet = key => {
+    if (key !== 'days') return
+    w.beforeSet = undefined
+    w.store.set('days', { value: { '2026-12-24': { turns: 5, tokens: 2000, usd: 1 } }, version: 9 })
+  }
+  await $.turn.complete({ answer: '', durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer' } as never)
+  await w.clock.settle()
+  expect((w.store.get('days')?.value as Record<string, { turns: number }>)['2026-12-24']?.turns).toBe(6)
+})
+
+test('data used is counted once a second and kept', async ($, on) => {
+  const w = world(on as never, { usage: { '2026-12-24': 5000, broken: 1 } })
+  await begin($ as never, w)
+  await seconds(w, 40)
+  const kept = w.store.get('usage')?.value as Record<string, number>
+  const added = (kept['2026-12-24'] ?? 0) - 5000
+  expect(added).toBeGreaterThan(20_000)
+  expect(added).toBeLessThan(45_000)
+})
+
+test('smooth bars can be off on the Card, and an old Card look keeps its drawn bars', async ($, on) => {
+  const w = world(on as never, { prefs: { layout: 'card', version: 8, barSmooth: 'off', features: {} } })
+  await begin($ as never, w)
+  const drawn = async () => {
+    const ui = await $.ui.mount({ ...(ABOVE as object), surface: 'desktop' } as never)
+    const found = await hasSvg(ui, /^Context \d+%/)
+    await (ui as never as { unmount: () => Promise<void> }).unmount()
+    return found
+  }
+  expect(await drawn()).toBe(true)
+  await say($ as never, 'barsmooth off')
+  expect(await drawn()).toBe(false)
+  await say($ as never, 'layout rows')
+  await say($ as never, 'layout card')
+  expect(await drawn(), 'choosing the Card draws them again').toBe(true)
+})
+
+test('old settings from before version 8 come over whole: the first beep and its steps agree', async ($, on) => {
+  const w = world(on as never, { prefs: { layout: 'rows', version: 7, tempWarn: 75, beepFrom: 70, speedMs: 'x', warn: 900 } })
+  await begin($ as never, w)
+  expect(await say($ as never, 'alert temp')).toContain('50°C = 1 beep')
+})
+
+test('every layout shows one Compact button, the most used tools and today', async ($, on) => {
+  const w = world(on as never, { days: { '2026-12-24': { turns: 4, tokens: 1000, usd: 0.5 }, broken: 'x' } })
+  await begin($ as never, w)
+  await $.session.end({ reason: 'clear', sessionId: 's0', resume: { id: 's0' } } as never)
+  await $.tool.call({ tool: 'Bash', command: 'ls' } as never)
+  for (const layout of ['card', 'rows', 'classic', 'original', 'lines', 'bars']) {
+    await say($ as never, `layout ${layout}`)
+    expect((await strip($ as never, { type: 'Button', key: 'view' })).length, `${layout} view`).toBe(1)
+    expect(await has($ as never, /Bash 1/), `${layout} tools`).toBe(true)
+    if (layout !== 'lines') expect(await has($ as never, /4 turns/), `${layout} today`).toBe(true)
+  }
+})
+
+test('Today starts over at midnight by itself', async ($, on) => {
+  const w = world(on as never, { days: { '2026-12-24': { turns: 4, tokens: 1000, usd: 0.5 } }, start: Date.parse('2026-12-24T23:59:50') })
+  await begin($ as never, w)
+  expect(await has($ as never, /4 turns/)).toBe(true)
+  await seconds(w, 16)
+  expect(await has($ as never, /4 turns/)).toBe(false)
+})
+
+const overheat = async ($: never, w: World, action: string) => {
+  await begin($, w)
+  await say($, `overheat ${action}`)
+  await say($, 'overheattemp 90')
+  w.gpu.temp = 95
+}
+const acted = (w: World) => w.runs.filter(one => /SetSuspendState|shutdown/.test(one))
+
+test('the overheat action warns for a full minute, and sleep really means sleep', async ($, on) => {
+  const w = world(on as never)
+  await overheat($ as never, w, 'sleep')
+  await seconds(w, 65)
+  expect(acted(w)).toEqual([])
+  expect(w.toasts.filter(one => one?.startsWith('Overheat at 95°C') === true).length).toBeGreaterThan(4)
+  await seconds(w, 12)
+  expect(acted(w).length).toBe(1)
+  expect(acted(w)[0]).toContain("SetSuspendState('Suspend'")
+})
+
+test('the overheat action can be cancelled, and by the card cooling down', async ($, on) => {
+  const w = world(on as never)
+  await overheat($ as never, w, 'shutdown')
+  await seconds(w, 20)
+  w.gpu.temp = 60
+  await seconds(w, 4)
+  expect(w.toasts.some(one => one?.includes('cooled down') === true)).toBe(true)
+  w.gpu.temp = 95
+  await seconds(w, 14)
+  expect(await say($ as never, 'overheat cancel')).toContain('cancelled')
+  await seconds(w, 62)
+  expect(acted(w)).toEqual([])
+})
+
+test('the overheat action can be cancelled from another chat', async ($, on) => {
+  const w = world(on as never)
+  await overheat($ as never, w, 'shutdown')
+  await seconds(w, 14)
+  expect((w.live().heat as { action?: string } | null)?.action, 'other chats see the countdown').toBe('shutdown')
+  w.put('cancel.json', { at: w.clock.now() })
+  await seconds(w, 65)
+  expect(acted(w)).toEqual([])
 })

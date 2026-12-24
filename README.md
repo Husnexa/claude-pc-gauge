@@ -2,7 +2,7 @@
 
 # Husnexa Claude PC Gauge
 
-A strip beside the Claude Code message box that shows your usage limits, the context window, git state, what Claude is doing right now, and live PC gauges that refresh every second. Every gauge has its own on/off switch, and every number (warning levels, temperatures, bar width, refresh speed) can be changed.
+A strip beside the Claude Code message box that shows your usage limits, the context window, git state, what Claude is doing right now, and live PC gauges that refresh every second. The PC gauges work on Windows, in any display language; on macOS and Linux only the Claude part shows. Every gauge has its own on/off switch, and every number (warning levels, temperatures, bar width, refresh speed) can be changed.
 
 An independent, unofficial mod. It is not made by or affiliated with Anthropic.
 
@@ -22,22 +22,23 @@ Answer `y` to add the marketplace, then pick a scope.
 ## What it shows
 
 - **Claude:** the 5-hour and weekly limits (with when they reset), context window use, an estimated spend, last turn and today's totals, a work timer, project and git branch (changes, unpublished commits).
-- **Your PC (Windows):** CPU load, clock and per-core load, RAM, GPU load, temperature, memory and power (NVIDIA), NPU, disks, network speed per adapter and data used per day, week and month, battery, Wi-Fi, and the apps using the most CPU, RAM, GPU or I/O (hover a gauge to see them).
-- **Alerts:** warning and hot levels in °C, a beep that gets faster as it heats, and an optional action at an overheat level (with a button to cancel it).
+- **Your PC (Windows):** CPU load, clock and per-core load, RAM, GPU load, GPU temperature, GPU memory and power (NVIDIA), NPU, disks, network speed per adapter and data used per day, week and month, battery, Wi-Fi, and the apps using the most CPU, RAM, GPU or I/O (hover a gauge to see them).
+- **Alerts:** a pop-up and one to five beeps at the steps you set (more beeps, not faster ones, as it rises), and an optional action (sleep or shut down) when the graphics card stays at the overheat level. That action first warns for 60 seconds on screen, with a cancel button in Settings and `/gauge overheat cancel`; it is off until you turn it on.
+- **Many chats open:** only one chat reads the PC, and the others show its readings, so more open chats do not mean more load. When that chat closes, another takes over.
 - **CSV log:** an optional sensor log, written locally.
 
 ## Making it yours
 
-Open the settings with `/gauge settings`, or press the gear on the strip. No typing is needed: everything is a button.
+Open the settings with `/gauge settings`, or press the gear on the strip. Nearly everything is a button. A few things are typed: your own colors (`/gauge color`), icons (`/gauge icon`), labels (`/gauge name`) and a daily budget.
 
-- **Where it sits:** above or below the message box (`Move down` / `Move up`). Below, there is room for one line, so `Expand` opens the full strip in a panel.
+- **Where it sits:** above or below the message box (`Move down` / `Move up`). Below, there is room for one line, which takes the place of Claude Code's own hint line there, so `Expand` opens the full strip in a panel.
 - **Card (the default look):** a new install starts as the full dashboard, and the quick look "First look (as built)" brings it back (or `/gauge preset card`). It puts the whole dashboard in one rounded box: drawn bars in even columns, 5-hour and weekly side by side, last turn, a context breakdown, recent turns, most-used tools, today, and the PC bars (CPU, RAM and disks on the left; GPU, GPU TEMP and GPU MEM on the right). Every row is still its own switch, and Undo brings your old look back.
 - **Background:** Light, System (follows the app), Dark, or Paper, Midnight, Forest, Sunset, Plum. The text and the header buttons take the colors of the background (`/gauge surface dark`). Under the message box the one-line hint keeps the app's own look.
 - **Order:** every row can be turned on or off and moved up or down. On the Card, each PC bar can be moved up or down and to the left or right column (`/gauge pcbar gpu left`, `/gauge move today up`), all from Settings too.
 - **Buttons:** Compact, Move down, Undo/Redo, Details, Copy path and Stop each have their own switch. The gear is always there. On the Card, Stop is a bold text in the Working row.
-- **Recent turns and Most used tools:** kept for the session, so a reload of the mod does not empty them; a new session starts clean.
+- **Recent turns and Most used tools:** kept for the session, so a reload of the mod does not empty them; a new session or `/clear` starts clean.
 - **Looks:** layouts (rows, classic, original, thin text, wide bars, card), compact or expanded, text size, color themes, icons, and quick looks including the first look.
-- **Bars:** eight bar styles, width, empty-part color, bold, thickness, and an optional smooth drawn bar with rounded ends (desktop).
+- **Bars:** nine bar styles, width, empty-part color, bold, thickness, and an optional smooth drawn bar with rounded ends (desktop).
 - **Colors:** colors that follow load, temperature and limits can be turned off separately for the PC and for Claude.
 - **Undo and redo:** every settings change can be undone and redone. `Save this look` keeps a look, and `Back to my saved look` or `Back to before I changed anything` bring one back.
 
@@ -49,7 +50,7 @@ It reads Windows performance counters and `nvidia-smi` as a normal user, with no
 
 ## Privacy
 
-Nothing leaves your PC. The mod makes no web requests. Settings and daily network totals are kept in Claude Code's own plugin folder as plain text.
+Nothing leaves your PC. The mod makes no web requests. Kept in Claude Code's own plugin folder as plain text: your settings and saved look, daily totals (turns, tokens, estimated cost, network data), the counts of tools used and recent turns, the latest PC readings (including the names of the busiest apps) that open chats share, and the sensor log if you turn it on. Prompts and answers are never stored.
 
 ## Support
 

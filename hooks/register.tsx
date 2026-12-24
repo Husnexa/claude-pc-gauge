@@ -291,6 +291,24 @@ function describeAlert(prefs: Prefs, id: string): string {
   return `${metric.label}: ${rule.on ? 'watched' : 'off'} · pop-up ${rule.popup ? 'on' : 'off'} · beep ${rule.beep ? 'on' : 'off'} · ${steps}`
 }
 
+// Moves one step by 5 to the next value no other step has, so a press never makes a step vanish.
+function shiftStep(steps: AlertStep[], index: number, way: 1 | -1): AlertStep[] {
+  const isTaken = (at: number) => steps.some((one, i) => i !== index && one.at === at)
+  let at = Math.max(1, Math.min(120, (steps[index]?.at ?? 0) + way * 5))
+  while (isTaken(at) && at > 1 && at < 120) at = Math.max(1, Math.min(120, at + way * 5))
+  return isTaken(at) ? steps : steps.map((one, i) => (i === index ? { ...one, at } : one))
+}
+
+// One more step: 5 above the last one, or in the highest free place when that is past 120.
+function addStep(steps: AlertStep[]): AlertStep[] {
+  const top = steps[steps.length - 1]
+  let at = Math.min(120, (top?.at ?? 45) + 5)
+  while (steps.some(one => one.at === at) && at > 1) at -= 1
+  const under = steps.filter(one => one.at < at)
+  const beeps = Math.min(MAX_BEEPS, (under[under.length - 1]?.beeps ?? 0) + 1)
+  return steps.some(one => one.at === at) ? steps : [...steps, { at, beeps }]
+}
+
 // Changes one item's rule; the steps stay sorted, unique and within the limits.
 async function editAlert($: EngineInterface, id: string, change: (rule: AlertRule) => AlertRule) {
   const prefs = await read($, prefsAtom)
@@ -416,7 +434,7 @@ const DEFAULT_PREFS: Prefs = {
   overheatAction: 'off',
   overheatTemp: 95,
   logSec: 10,
-  version: 8,
+  version: 9,
   apps: 3,
   hidden: [],
   order: [...ROWS],
@@ -439,7 +457,7 @@ const EMPTY_TURN: TurnInfo = {
 const prefsAtom = atom(
   { plugin: 'husnexa-claude-pc-gauge', key: 'prefs' } as const,
   DEFAULT_PREFS,
-  { shape: 'prefs-10' },
+  { shape: 'prefs-11' },
 )
 const pcAtom = atom({ plugin: 'husnexa-claude-pc-gauge', key: 'pc' } as const, null, {
   shape: 'pc-3',
@@ -471,16 +489,21 @@ const SPARK = '▁▂▃▄▅▆▇█'
 
 // ------------------------------------------------------------- sampler scripts
 
-// One PowerShell for the session: it prints one JSON line every second.
-const MAIN_SCRIPT = `
+// One PowerShell for the PC (whichever chat reads for all): it prints one JSON line every second.
+// Counter names are translated on a non-English Windows, so Get-Counter does not find the English
+// ones there. The same figures then come from CIM, whose class and property names are never translated;
+// they are shaped like Get-Counter's samples, so one body reads both.
+const SAMPLE = `function Smp($path,$name,$value){[pscustomobject]@{Path=$path;InstanceName=$name;CookedValue=[double]$value}}
+function HasCounter($path){try{$null=Get-Counter $path -ErrorAction Stop;$true}catch{$false}}
+`
+const mainScript = (isCim = false) => `
 $ErrorActionPreference='SilentlyContinue'
-$p=Get-CimInstance Win32_Processor|Select-Object -First 1
+${SAMPLE}$p=Get-CimInstance Win32_Processor|Select-Object -First 1
 $maxMhz=[double]$p.MaxClockSpeed
 $totalMb=[math]::Round([double](Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize/1024)
 $cs=@('\\Processor Information(*)\\% Processor Utility','\\Processor Information(_Total)\\% Processor Performance','\\Memory\\Available MBytes','\\Network Interface(*)\\Bytes Received/sec','\\Network Interface(*)\\Bytes Sent/sec','\\LogicalDisk(*)\\Free Megabytes','\\LogicalDisk(*)\\% Free Space','\\LogicalDisk(*)\\% Disk Time','\\LogicalDisk(*)\\Disk Read Bytes/sec','\\LogicalDisk(*)\\Disk Write Bytes/sec')
 $n=0;$bat=$null
-Get-Counter -Counter $cs -SampleInterval 1 -Continuous|ForEach-Object{
-$s=$_.CounterSamples
+$work={param($s)
 $cpu=($s|Where-Object{$_.Path -like '*(_total)\\% processor utility'}|Select-Object -First 1).CookedValue
 $perf=($s|Where-Object{$_.Path -like '*(_total)\\% processor performance'}|Select-Object -First 1).CookedValue
 $avail=($s|Where-Object{$_.Path -like '*\\memory\\available mbytes'}|Select-Object -First 1).CookedValue
@@ -497,17 +520,29 @@ $n++
 if($n%10 -eq 1){$b=Get-CimInstance Win32_Battery|Select-Object -First 1;if($b){$bat=@{pct=$b.EstimatedChargeRemaining;ac=($b.BatteryStatus -eq 2)}}else{$bat=$null}}
 $o=[ordered]@{cpu=[math]::Min(100,[math]::Round($cpu,1));mhz=[math]::Round($maxMhz*$perf/100);cores=$cores;ramTotalMb=$totalMb;ramAvailMb=[math]::Round($avail);nets=$nets;disks=$disks;bat=$bat}
 [Console]::Out.WriteLine(($o|ConvertTo-Json -Compress -Depth 5));[Console]::Out.Flush()
-}`
+}
+if(${isCim ? '$false' : "(HasCounter '\\Processor Information(_Total)\\% Processor Utility')"}){
+Get-Counter -Counter $cs -SampleInterval 1 -Continuous|ForEach-Object{. $work $_.CounterSamples}
+}else{
+while($true){
+$all=@()
+foreach($c in (Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Property Name,PercentProcessorUtility,PercentProcessorPerformance)){$all+=Smp "p($($c.Name))\\% processor utility" $c.Name $c.PercentProcessorUtility;$all+=Smp "p($($c.Name))\\% processor performance" $c.Name $c.PercentProcessorPerformance}
+foreach($c in (Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -Property AvailableMBytes)){$all+=Smp '\\memory\\available mbytes' '' $c.AvailableMBytes}
+foreach($c in (Get-CimInstance Win32_PerfFormattedData_Tcpip_NetworkInterface -Property Name,BytesReceivedPersec,BytesSentPersec)){$all+=Smp 'n\\bytes received/sec' $c.Name $c.BytesReceivedPersec;$all+=Smp 'n\\bytes sent/sec' $c.Name $c.BytesSentPersec}
+$sz=@{};foreach($c in (Get-CimInstance Win32_LogicalDisk -Property DeviceID,Size)){if($c.Size){$sz[$c.DeviceID]=[double]$c.Size/1MB}}
+foreach($c in (Get-CimInstance Win32_PerfFormattedData_PerfDisk_LogicalDisk -Property Name,FreeMegabytes,PercentFreeSpace,PercentDiskTime,DiskReadBytesPersec,DiskWriteBytesPersec)){$all+=Smp 'd\\free megabytes' $c.Name $c.FreeMegabytes;$all+=Smp 'd\\% free space' $c.Name $(if($sz[$c.Name]){100*$c.FreeMegabytes/$sz[$c.Name]}else{$c.PercentFreeSpace});$all+=Smp 'd\\% disk time' $c.Name $c.PercentDiskTime;$all+=Smp 'd\\disk read bytes/sec' $c.Name $c.DiskReadBytesPersec;$all+=Smp 'd\\disk write bytes/sec' $c.Name $c.DiskWriteBytesPersec}
+. $work $all
+Start-Sleep -Milliseconds 1500
+}}`
 
-// Started only while an app list or the Windows GPU load is on: they read
-// hundreds of counters, so they run every two seconds.
-const EXTRA_SCRIPT = `
+// Started only while an app list, the hover lists or the Windows GPU load are on. They read
+// hundreds of counters: every 2 seconds for a figure on the strip, every 5 for the hover lists alone.
+const extraScript = (every: number, isCim = false) => `
 $ErrorActionPreference='SilentlyContinue'
-$cores=[int](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+${SAMPLE}$cores=[int](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
 if($cores -lt 1){$cores=1}
 $cs=@('\\Process(*)\\% Processor Time','\\Process(*)\\Working Set - Private','\\Process(*)\\IO Data Bytes/sec','\\GPU Engine(*)\\Utilization Percentage')
-Get-Counter -Counter $cs -SampleInterval 2 -Continuous|ForEach-Object{
-$s=$_.CounterSamples
+$work={param($s)
 $cpu=@($s|Where-Object{$_.Path -like '*% processor time' -and $_.InstanceName -ne '_total' -and $_.InstanceName -ne 'idle'}|Group-Object{$_.InstanceName -replace '#\\d+$',''}|ForEach-Object{@{n=$_.Name;v=[math]::Round(($_.Group|Measure-Object CookedValue -Sum).Sum/$cores,1)}}|Sort-Object{$_.v} -Descending|Select-Object -First 5)
 $mem=@($s|Where-Object{$_.Path -like '*working set - private' -and $_.InstanceName -ne '_total' -and $_.InstanceName -ne 'idle'}|Group-Object{$_.InstanceName -replace '#\\d+$',''}|ForEach-Object{@{n=$_.Name;v=[math]::Round(($_.Group|Measure-Object CookedValue -Sum).Sum/1MB)}}|Sort-Object{$_.v} -Descending|Select-Object -First 5)
 $g=0
@@ -520,14 +555,25 @@ foreach($x in ($s|Where-Object{$_.Path -like '*gpu engine*'})){if($x.InstanceNam
 $ga=@($gp.GetEnumerator()|Sort-Object Value -Descending|Select-Object -First 4|ForEach-Object{$n=(Get-Process -Id ([int]$_.Key)).ProcessName;if($n){@{n=$n;v=[math]::Round([math]::Min(100,$_.Value),1)}}})
 $o=[ordered]@{gpu=[math]::Min(100,[math]::Round($g,1));cpu=$cpu;mem=$mem;disk=$dk;npu=[math]::Min(100,[math]::Round($npu,1));gapps=$ga}
 [Console]::Out.WriteLine(($o|ConvertTo-Json -Compress -Depth 5));[Console]::Out.Flush()
-}`
+}
+if(${isCim ? '$false' : "(HasCounter '\\Process(_Total)\\% Processor Time')"}){
+Get-Counter -Counter $cs -SampleInterval ${every} -Continuous|ForEach-Object{. $work $_.CounterSamples}
+}else{
+while($true){
+$all=New-Object System.Collections.ArrayList
+foreach($c in (Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Property Name,PercentProcessorTime,WorkingSetPrivate,IODataBytesPersec)){[void]$all.Add((Smp 'p\\% processor time' $c.Name $c.PercentProcessorTime));[void]$all.Add((Smp 'p\\working set - private' $c.Name $c.WorkingSetPrivate));[void]$all.Add((Smp 'p\\io data bytes/sec' $c.Name $c.IODataBytesPersec))}
+foreach($c in (Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -Property Name,UtilizationPercentage)){[void]$all.Add((Smp 'gpu engine\\utilization percentage' $c.Name $c.UtilizationPercentage))}
+. $work $all
+Start-Sleep -Seconds ${every}
+}}`
 
 const nvidiaArgv = (ms: number) => [
   'nvidia-smi',
   '--query-gpu=index,name,utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw,clocks.sm',
   '--format=csv,noheader,nounits',
   '-lms',
-  String(ms),
+  // The graphics driver is asked once a second at most, so the card can still rest.
+  String(Math.max(1_000, ms)),
 ]
 
 // CPU load straight from the kernel's own clock counters: no Get-Counter
@@ -656,7 +702,7 @@ const ICONS: Record<string, Record<string, string>> = {
 }
 
 const iconFor = (prefs: Prefs, key: string) =>
-  prefs.icons ? (prefs.names[`icon:${key}`] ?? ICONS[prefs.iconSet]?.[key] ?? '') : ''
+  prefs.icons ? (prefs.names[`icon:${key}`] ?? ICONS[prefs.iconSet]?.[key] ?? '').trim() : ''
 
 const palette = (prefs: Prefs) =>
   prefs.theme === 'custom' ? prefs.colors : (THEMES[prefs.theme] ?? THEMES.blue!)
@@ -751,6 +797,7 @@ const cleanPrefs = (value: unknown): Prefs => {
   }
   const order = strings(given.order).filter(id => ROWS.some(row => row === id))
   const isBefore8 = (num(given.version) ?? 0) < 8
+  const isBefore9 = (num(given.version) ?? 0) < 9
   // Nothing saved yet (a new install): the first look, the Card dashboard. A saved look is never changed.
   const isFresh = given.layout === undefined
   const features = isFresh ? firstLookFeatures() : defaultFeatures()
@@ -768,6 +815,9 @@ const cleanPrefs = (value: unknown): Prefs => {
   const wasBeep = inRange(given.beepFrom, 20, 120, 50)
   const isOldDefault = isBefore8 && wasWarn === 75 && wasBeep === 70
   const tempWarn = isOldDefault ? 50 : wasWarn
+  const beepFrom = isOldDefault ? 50 : inRange(given.beepFrom, 30, 95, 50)
+  // Before version 9 the Card drew its smooth bars even with "off": such a look keeps them.
+  const wasForced = isBefore9 && given.layout === 'card'
   return {
     isCompact: given.isCompact === true,
     size:
@@ -801,8 +851,8 @@ const cleanPrefs = (value: unknown): Prefs => {
     btnBold: given.btnBold !== false,
     btnBox: given.btnBox === true,
     pcLayout: cleanPcLayout(given.pcLayout),
-    alerts: cleanAlerts(given.alerts, inRange(given.beepFrom, 30, 95, 50), inRange(given.beepStep, 1, 20, 5)),
-    barSmooth: given.barSmooth === 'slim' || given.barSmooth === 'medium' || given.barSmooth === 'thick' ? given.barSmooth : isFresh ? 'medium' : 'off',
+    alerts: cleanAlerts(given.alerts, beepFrom, inRange(given.beepStep, 1, 20, 5)),
+    barSmooth: given.barSmooth === 'slim' || given.barSmooth === 'medium' || given.barSmooth === 'thick' ? given.barSmooth : isFresh || wasForced ? 'medium' : 'off',
     colorPc: given.colorPc !== false,
     colorClaude: given.colorClaude !== false,
     chipColor: given.chipColor === 'ok' ? 'ok' : hex(given.chipColor, 'ok'),
@@ -814,9 +864,13 @@ const cleanPrefs = (value: unknown): Prefs => {
     },
     names: Object.fromEntries(
       Object.entries(obj(given.names)).flatMap(([key, value]) =>
-        typeof value === 'string' && value.trim() !== '' && key.length <= 40
-          ? [[key, [...value.trim()].slice(0, 24).join('')]]
-          : [],
+        typeof value !== 'string' || key.length > 40
+          ? []
+          : value.trim() !== ''
+            ? [[key, [...value.trim()].slice(0, 24).join('')]]
+            : key.startsWith('icon:') && value !== ''
+              ? [[key, ' ']] // "none": no icon at all
+              : [],
       ),
     ),
     modelNames:
@@ -838,14 +892,14 @@ const cleanPrefs = (value: unknown): Prefs => {
     high: Math.max(warn, inRange(given.high, 1, 100, 90)),
     tempWarn,
     tempHigh: Math.max(tempWarn, inRange(given.tempHigh, 20, 120, 85)),
-    beepFrom: isOldDefault ? 50 : inRange(given.beepFrom, 30, 95, 50),
+    beepFrom,
     overheatAction:
       given.overheatAction === 'sleep' || given.overheatAction === 'hibernate' || given.overheatAction === 'shutdown'
         ? given.overheatAction
         : 'off',
     overheatTemp: inRange(given.overheatTemp, 60, 120, 95),
     logSec: inRange(given.logSec, 2, 3600, 10),
-    version: 8,
+    version: 9,
     beepStep: inRange(given.beepStep, 1, 20, 5),
     apps: inRange(given.apps, 1, 5, 3),
     hidden: strings(given.hidden).filter(id => ROWS.some(row => row === id)),
@@ -859,20 +913,20 @@ const cleanPrefs = (value: unknown): Prefs => {
 
 let generation = 0
 let core: Record<string, unknown> | null = null
+let coreAt = 0
 let extra: Record<string, unknown> | null = null
 let extraAt = 0
 const nvidia = new Map<number, GpuInfo & { at: number }>()
 let cpuHistory: number[] = []
 let gpuHistory: number[] = []
+// Data used per day: what the store holds, and what was counted since it was last written.
 let usage: Record<string, number> = {}
-let usageDirty = false
+let usagePending: Record<string, number> = {}
 let lastSaved = 0
 let lastSample = 0
 let fastCpu: number | undefined
 let fastAt = 0
 let speedMs = 500
-let lastTempLevel = 0
-let lastBeepStep = 0
 let isExtraRunning = false
 let logLines: string[] = []
 let lastLogFlush = 0
@@ -924,14 +978,59 @@ async function refreshGit($: EngineInterface) {
   }
 }
 
+// ------------------------------------------------------- the shared store
+
+// Every open chat shares one store. A value is read, changed and written only if no other chat
+// wrote it meanwhile; else it is read again, so no chat undoes what another one saved.
+async function changeStore<T>($: EngineInterface, key: string, change: (latest: unknown) => T): Promise<T> {
+  for (let tries = 0; tries < 6; tries += 1) {
+    const answer: unknown = await $.store.get(key, { isVersioned: true })
+    const held = obj(answer)
+    // A Claude Code without versions answers the bare value (settings carry a "version" of their own).
+    const isVersioned = 'version' in held && Object.keys(held).every(one => one === 'value' || one === 'version')
+    const version = isVersioned ? num(held.version) : undefined
+    const next = change(isVersioned ? held.value : answer)
+    if (version === undefined) {
+      await $.store.set(key, next)
+      return next
+    }
+    if ((await $.store.set(key, next, { ifVersion: version })).isSet) return next
+  }
+  throw new Error(`The store stayed busy: ${key}`)
+}
+
+const cleanUsage = (value: unknown): Record<string, number> =>
+  Object.fromEntries(
+    Object.entries(obj(value)).flatMap(([key, bytes]) =>
+      /^\d{4}-\d\d-\d\d$/.test(key) && num(bytes) !== undefined && (bytes as number) >= 0 ? [[key, bytes as number]] : [],
+    ),
+  )
+
+async function flushUsage($: EngineInterface, now: number) {
+  const adding = usagePending
+  if (Object.keys(adding).length === 0) return
+  usagePending = {}
+  const cutoff = now - 400 * 86_400_000
+  try {
+    usage = await changeStore($, 'usage', latest => {
+      const next = cleanUsage(latest)
+      for (const [key, bytes] of Object.entries(adding)) next[key] = (next[key] ?? 0) + bytes
+      return Object.fromEntries(Object.entries(next).filter(([key]) => Date.parse(`${key}T00:00:00`) > cutoff))
+    })
+  } catch {
+    // Not written: count it again at the next try.
+    for (const [key, bytes] of Object.entries(adding)) usagePending[key] = (usagePending[key] ?? 0) + bytes
+  }
+}
+
 // ------------------------------------------------- today's totals (kept 60 days)
 
-let days: Record<string, { turns: number; tokens: number; usd: number }> = {}
+type Days = Record<string, { turns: number; tokens: number; usd: number }>
+const NO_DAY = { turns: 0, tokens: 0, usd: 0 }
 
-async function loadDays($: EngineInterface, now: number) {
-  const stored = obj(await $.store.get('days'))
-  days = Object.fromEntries(
-    Object.entries(stored).flatMap(([key, value]) => {
+const cleanDays = (value: unknown): Days =>
+  Object.fromEntries(
+    Object.entries(obj(value)).flatMap(([key, value]) => {
       const one = obj(value)
       const turns = num(one.turns)
       const tokensUsed = num(one.tokens)
@@ -941,21 +1040,25 @@ async function loadDays($: EngineInterface, now: number) {
         : []
     }),
   )
-  const today = days[dayKey(now)] ?? { turns: 0, tokens: 0, usd: 0 }
-  await update($, todayAtom, () => today)
+
+// Read again on every tick: the other chats add to it, and it starts over at midnight.
+async function loadDays($: EngineInterface, now: number) {
+  const today = cleanDays(await $.store.get('days'))[dayKey(now)] ?? NO_DAY
+  const shown = await read($, todayAtom)
+  if (JSON.stringify(shown) !== JSON.stringify(today)) await update($, todayAtom, () => today)
 }
 
 async function addToday($: EngineInterface, now: number, tokensUsed: number, usd: number) {
   const key = dayKey(now)
-  const was = days[key] ?? { turns: 0, tokens: 0, usd: 0 }
-  const next = { turns: was.turns + 1, tokens: was.tokens + tokensUsed, usd: was.usd + usd }
-  days = Object.fromEntries(
-    Object.entries({ ...days, [key]: next }).filter(
-      ([one]) => now - Date.parse(`${one}T00:00:00`) < 60 * 86_400_000,
-    ),
-  )
-  await update($, todayAtom, () => next)
-  await $.store.set('days', days)
+  const days = await changeStore($, 'days', latest => {
+    const all = cleanDays(latest)
+    const was = all[key] ?? NO_DAY
+    all[key] = { turns: was.turns + 1, tokens: was.tokens + tokensUsed, usd: was.usd + usd }
+    return Object.fromEntries(
+      Object.entries(all).filter(([one]) => now - Date.parse(`${one}T00:00:00`) < 60 * 86_400_000),
+    ) as Days
+  })
+  await update($, todayAtom, () => days[key] ?? NO_DAY)
 }
 
 // --------------------------------------------------------------- settings
@@ -967,23 +1070,83 @@ const redoStack: Prefs[] = []
 // The look as it was before the first change this session, and the look the person saved.
 let startLook: Prefs | null = null
 let savedLook: Prefs | null = null
-async function save($: EngineInterface, prefs: Prefs, isHistory = false) {
-  if (!isHistory) {
-    const before = await read($, prefsAtom)
-    if (JSON.stringify(before) !== JSON.stringify(prefs)) {
-      if (startLook === null) startLook = before
-      undoStack.push(before)
-      if (undoStack.length > 50) undoStack.shift()
-      redoStack.length = 0
-    }
+
+// What changed from one set of settings to another, put on top of the latest saved ones: a change
+// made in this chat never takes back one made in another.
+function mergePrefs(before: Prefs, after: Prefs, latest: Prefs): Prefs {
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+  const was = before as unknown as Record<string, unknown>
+  const now = after as unknown as Record<string, unknown>
+  const out = { ...(latest as unknown as Record<string, unknown>) }
+  for (const key of Object.keys(now)) {
+    if (same(was[key], now[key])) continue
+    if (['features', 'alerts', 'names', 'colors', 'where'].includes(key)) {
+      const a = obj(was[key])
+      const b = obj(now[key])
+      const part = { ...obj(out[key]) }
+      for (const one of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        if (same(a[one], b[one])) continue
+        if (b[one] === undefined) delete part[one]
+        else part[one] = b[one]
+      }
+      out[key] = part
+    } else out[key] = now[key]
   }
+  return cleanPrefs(out)
+}
+
+let savedText = ''
+let saveCount = 0
+
+async function save($: EngineInterface, prefs: Prefs, isHistory = false) {
+  const before = await read($, prefsAtom)
+  if (!isHistory && JSON.stringify(before) !== JSON.stringify(prefs)) {
+    if (startLook === null) startLook = before
+    undoStack.push(before)
+    if (undoStack.length > 50) undoStack.shift()
+    redoStack.length = 0
+  }
+  saveCount += 1
   await update($, prefsAtom, () => prefs)
-  await $.store.set('prefs', prefs)
+  try {
+    const written = await changeStore($, 'prefs', latest =>
+      mergePrefs(before, prefs, latest === undefined || latest === null ? before : cleanPrefs(latest)),
+    )
+    // Equal: nothing new from another chat. Else the next tick shows theirs here too.
+    if (JSON.stringify(written) === JSON.stringify(cleanPrefs(prefs))) savedText = JSON.stringify(written)
+  } catch {
+    $.ui.toast('The setting works in this chat but could not be saved. Press it again to save it.')
+  }
+}
+
+// Settings changed in another chat show here too. Compact and above/below stay each chat's own.
+async function syncPrefs($: EngineInterface) {
+  const count = saveCount
+  const stored = await $.store.get('prefs')
+  if (stored === undefined || stored === null || count !== saveCount) return
+  const latest = cleanPrefs(stored)
+  const text = JSON.stringify(latest)
+  if (text === savedText) return
+  savedText = text
+  const mine = await read($, prefsAtom)
+  if (count !== saveCount) return
+  await update($, prefsAtom, () => ({ ...latest, isCompact: mine.isCompact, place: mine.place }))
+  await setSpeed($, latest.speedMs)
+}
+
+async function setSpeed($: EngineInterface, ms: number) {
+  if (ms === speedMs) return
+  speedMs = ms
+  if (role === 'leader') startSamplers($)
 }
 
 async function saveLook($: EngineInterface): Promise<string> {
   savedLook = await read($, prefsAtom)
-  await $.store.set('saved', savedLook)
+  try {
+    await $.store.set('saved', savedLook)
+  } catch {
+    return 'This look is kept for this chat, but it could not be saved. Press "Save this look" again.'
+  }
   return 'Saved. "Back to my saved look" brings this look back any time.'
 }
 
@@ -998,11 +1161,7 @@ async function restoreLook($: EngineInterface, which: 'saved' | 'start'): Promis
       ? 'Nothing was changed yet, so there is nothing to go back to.'
       : 'No saved look yet. Press "Save this look" first.'
   }
-  const current = await read($, prefsAtom)
-  if (target.speedMs !== current.speedMs) {
-    speedMs = target.speedMs
-    void startSamplers($)
-  }
+  await setSpeed($, target.speedMs)
   await save($, target)
   return which === 'start' ? 'Back to how it was before you changed things. Undo brings the changes back.' : 'Back to your saved look. Undo brings the changes back.'
 }
@@ -1014,10 +1173,7 @@ async function stepHistory($: EngineInterface, direction: 'undo' | 'redo'): Prom
   if (target === undefined) return direction === 'undo' ? 'Nothing to undo.' : 'Nothing to redo.'
   const current = await read($, prefsAtom)
   to.push(current)
-  if (target.speedMs !== current.speedMs) {
-    speedMs = target.speedMs
-    void startSamplers($)
-  }
+  await setSpeed($, target.speedMs)
   await save($, target, true)
   return `${direction === 'undo' ? 'Undone' : 'Redone'}. ${undoStack.length} left to undo, ${redoStack.length} to redo.`
 }
@@ -1044,13 +1200,27 @@ async function setPref($: EngineInterface, change: Partial<Prefs>) {
   await save($, { ...(await read($, prefsAtom)), ...change })
 }
 
+// The two "hot" levels keep their order: moving one past the other takes the other along.
+async function stepTemp($: EngineInterface, key: 'tempWarn' | 'tempHigh' | 'overheatTemp', by: number, low: number, high: number) {
+  const prefs = await read($, prefsAtom)
+  const value = Math.max(low, Math.min(high, prefs[key] + by))
+  const next = { ...prefs, [key]: value }
+  if (key === 'tempWarn') next.tempHigh = Math.max(value, next.tempHigh)
+  if (key === 'tempHigh') next.tempWarn = Math.min(value, next.tempWarn)
+  await save($, next)
+}
+
 // ---------------------------------------------------------- sampling
 
 function compose(now: number): Pc | null {
-  if (core === null) return null
-  const ramTotal = num(core.ramTotalMb)
-  const ramAvail = num(core.ramAvailMb)
-  const nets: NetInfo[] = list(core.nets).flatMap(one => {
+  // Each reader counts for itself: one that is silent leaves its own figures out, not the others.
+  const main = core !== null && now - coreAt < 8_000 ? core : {}
+  const isFastFresh = fastCpu !== undefined && now - fastAt < 3_000
+  const gpus = [...nvidia.values()].filter(one => now - one.at < STALE_MS).sort((a, b) => a.index - b.index)
+  if (Object.keys(main).length === 0 && !isFastFresh && gpus.length === 0) return null
+  const ramTotal = num(main.ramTotalMb)
+  const ramAvail = num(main.ramAvailMb)
+  const nets: NetInfo[] = list(main.nets).flatMap(one => {
     const net = obj(one)
     const down = num(net.down)
     const up = num(net.up)
@@ -1061,7 +1231,7 @@ function compose(now: number): Pc | null {
   const real = nets.filter(
     one => !/virtual|vmware|hyper-v|loopback|pseudo|isatap|teredo|bluetooth|vethernet/i.test(one.name),
   )
-  const disks: DiskInfo[] = list(core.disks).flatMap(one => {
+  const disks: DiskInfo[] = list(main.disks).flatMap(one => {
     const disk = obj(one)
     const free = num(disk.freeMb)
     const total = num(disk.totalMb)
@@ -1084,27 +1254,26 @@ function compose(now: number): Pc | null {
       const v = num(app.v)
       return typeof app.n === 'string' && v !== undefined ? [{ name: app.n, value: v }] : []
     })
-  const isExtraFresh = extra !== null && now - extraAt < 8_000
-  const bat = obj(core.bat)
+  const isExtraFresh = extra !== null && now - extraAt < 16_000
+  const bat = obj(main.bat)
   const batteryPct = num(bat.pct)
   const day = dayKey(now)
   let week = 0
   let month = 0
-  for (const [key, bytes] of Object.entries(usage)) {
+  for (const key of new Set([...Object.keys(usage), ...Object.keys(usagePending)])) {
+    const bytes = (usage[key] ?? 0) + (usagePending[key] ?? 0)
     const age = (now - Date.parse(`${key}T00:00:00`)) / 86_400_000
     if (age < 7) week += bytes
     if (key.slice(0, 7) === day.slice(0, 7)) month += bytes
   }
   return {
     at: now,
-    cpuLoad: fastCpu !== undefined && now - fastAt < 3_000 ? fastCpu : num(core.cpu),
-    cores: list(core.cores).flatMap(one => (num(one) === undefined ? [] : [num(one) as number])),
-    cpuMhz: num(core.mhz),
+    cpuLoad: isFastFresh ? fastCpu : num(main.cpu),
+    cores: list(main.cores).flatMap(one => (num(one) === undefined ? [] : [num(one) as number])),
+    cpuMhz: num(main.mhz),
     cpuHistory,
     gpuHistory,
-    gpus: [...nvidia.values()]
-      .filter(one => now - one.at < STALE_MS)
-      .sort((a, b) => a.index - b.index),
+    gpus,
     windowsGpuLoad: isExtraFresh ? num(extra?.gpu) : undefined,
     ramUsedGb:
       ramTotal !== undefined && ramAvail !== undefined ? (ramTotal - ramAvail) / 1024 : undefined,
@@ -1113,9 +1282,9 @@ function compose(now: number): Pc | null {
     nets,
     downBps: real.reduce((sum, one) => sum + one.downBps, 0),
     upBps: real.reduce((sum, one) => sum + one.upBps, 0),
-    usedToday: usage[day] ?? 0,
-    usedWeek: week,
-    usedMonth: month,
+    usedToday: sharedUsed !== null ? sharedUsed.today : (usage[day] ?? 0) + (usagePending[day] ?? 0),
+    usedWeek: sharedUsed !== null ? sharedUsed.week : week,
+    usedMonth: sharedUsed !== null ? sharedUsed.month : month,
     batteryPct,
     isCharging: batteryPct === undefined ? undefined : bat.ac === true,
     topCpu: isExtraFresh ? apps(extra?.cpu) : [],
@@ -1155,8 +1324,11 @@ async function onMainLine($: EngineInterface, line: string) {
   } catch {
     return
   }
-  core = obj(parsed)
   const now = await $.clock.now()
+  // Bytes a second times the seconds since the last line (they slip past one under load).
+  const passed = coreAt === 0 ? 1 : Math.max(0, Math.min(10, (now - coreAt) / 1000))
+  core = obj(parsed)
+  coreAt = now
   const cpu = num(core.cpu)
   const isFastOn = fastCpu !== undefined && now - fastAt < 3_000
   if (cpu !== undefined && !isFastOn) cpuHistory = [...cpuHistory, cpu].slice(-HISTORY)
@@ -1167,8 +1339,7 @@ async function onMainLine($: EngineInterface, line: string) {
   const pc = compose(now)
   if (pc !== null) {
     const key = dayKey(now)
-    usage[key] = (usage[key] ?? 0) + (pc.downBps ?? 0) + (pc.upBps ?? 0)
-    usageDirty = true
+    usagePending[key] = (usagePending[key] ?? 0) + ((pc.downBps ?? 0) + (pc.upBps ?? 0)) * passed
   }
   await publish($)
 }
@@ -1194,6 +1365,7 @@ async function onNvidiaLine($: EngineInterface, line: string) {
     watts: n(watts),
     mhz: n(mhz),
   })
+  await publish($)
 }
 
 async function onExtraLine(line: string, $: EngineInterface) {
@@ -1248,7 +1420,7 @@ async function runMain($: EngineInterface, mine: number) {
     '-ExecutionPolicy',
     'Bypass',
     '-Command',
-    MAIN_SCRIPT,
+    mainScript(),
   ]
   await runLines($, mine, argv, line => onMainLine($, line), () => true, 20)
 }
@@ -1271,17 +1443,24 @@ async function runFast($: EngineInterface, mine: number) {
   await runLines($, mine, argv, line => onFastLine($, line), () => true, 5)
 }
 
-// New speed: stop the readers and start them again.
-async function startSamplers($: EngineInterface) {
+// Starts the readers, or stops the old ones and starts them again (a new speed).
+function startSamplers($: EngineInterface) {
   generation += 1
   const mine = generation
   fastCpu = undefined
-  void runMain($, mine)
-  void runNvidia($, mine)
-  void runFast($, mine)
+  isExtraRunning = false
+  void runMain($, mine).catch(() => undefined)
+  void runNvidia($, mine).catch(() => undefined)
+  void runFast($, mine).catch(() => undefined)
 }
 
+// Seconds between readings of the app lists: 0 = not wanted.
+let extraEvery = 0
+let extraRestAt = 0
+let extraRun = 0
+
 async function runExtra($: EngineInterface, mine: number) {
+  const every = extraEvery
   const argv = [
     'powershell.exe',
     '-NoProfile',
@@ -1289,25 +1468,223 @@ async function runExtra($: EngineInterface, mine: number) {
     '-ExecutionPolicy',
     'Bypass',
     '-Command',
-    EXTRA_SCRIPT,
+    extraScript(every),
   ]
+  extraRun += 1
+  const run = extraRun
   isExtraRunning = true
   try {
-    await runLines(
-      $,
-      mine,
-      argv,
-      line => onExtraLine(line, $),
-      () => wantsExtra,
-      5,
-    )
+    await runLines($, mine, argv, line => onExtraLine(line, $), () => run === extraRun && extraEvery === every, 5)
   } finally {
-    isExtraRunning = false
-    extra = null
+    if (run === extraRun && mine === generation) {
+      isExtraRunning = false
+      // It gave up by itself (it cannot run here): try again in ten minutes, not all the time.
+      if (extraEvery === every) extraRestAt = (await $.clock.now().catch(() => 0)) + 600_000
+    }
   }
 }
 
-let wantsExtra = false
+// ------------------------------------------- one reader for every open chat
+
+// Only one chat reads the PC, whatever number is open. It writes the readings once a second to a
+// file in the mod's own data folder and the others read them there. The file is also the claim:
+// it carries its owner and a time, and when that is LEASE_MS old another chat takes over.
+const LEASE_MS = 8_000
+let role: 'idle' | 'leader' | 'follower' = 'idle'
+let shareDir = ''
+let me = ''
+let liveVersion: number | undefined
+let shareFails = 0
+let isAwake = false
+let isWindows = true
+let hasHover = false
+let sharedUsed: { today: number; week: number; month: number } | null = null
+let sharedEvery = 0
+let askedAt = 0
+let cancelSeen = 0
+
+// Readings are wanted once a person can see the strip: a run with no screen starts nothing.
+async function wake($: EngineInterface) {
+  if (isAwake) return
+  isAwake = true
+  await shareStep($).catch(() => undefined)
+  await Promise.resolve()
+    .then(async () => checkExtra($, await read($, prefsAtom), await $.clock.now()))
+    .catch(() => undefined)
+}
+
+const readJson = async ($: EngineInterface, file: string): Promise<Record<string, unknown>> => {
+  try {
+    return obj(JSON.parse(String(await $.fs.read(file))))
+  } catch {
+    return {}
+  }
+}
+
+function lead($: EngineInterface) {
+  role = 'leader'
+  sharedUsed = null
+  startSamplers($)
+  void $.store.get('usage').then(value => { usage = cleanUsage(value) }).catch(() => undefined)
+}
+
+async function stepDown($: EngineInterface, now: number) {
+  role = 'follower'
+  generation += 1
+  isExtraRunning = false
+  await flushUsage($, now)
+}
+
+function liveText(now: number): string {
+  const pc = compose(now)
+  return JSON.stringify({
+    owner: me,
+    at: now,
+    core,
+    coreAt,
+    fastCpu,
+    fastAt,
+    gpus: [...nvidia.values()],
+    extra,
+    extraAt,
+    extraEvery,
+    cpuHistory,
+    gpuHistory,
+    used: { today: pc?.usedToday ?? 0, week: pc?.usedWeek ?? 0, month: pc?.usedMonth ?? 0 },
+    heat,
+  })
+}
+
+// Another chat's readings become this one's. A new owner that has read nothing yet leaves the old ones.
+async function follow($: EngineInterface, live: Record<string, unknown>) {
+  role = 'follower'
+  if (live.core !== null && typeof live.core === 'object') {
+    core = obj(live.core)
+    coreAt = num(live.coreAt) ?? 0
+  }
+  fastCpu = num(live.fastCpu)
+  fastAt = num(live.fastAt) ?? 0
+  for (const one of list(live.gpus)) {
+    const gpu = obj(one)
+    const index = num(gpu.index)
+    const at = num(gpu.at)
+    const load = num(gpu.load)
+    if (index === undefined || at === undefined || load === undefined || typeof gpu.name !== 'string') continue
+    nvidia.set(index, {
+      index, at, load, name: gpu.name,
+      tempC: num(gpu.tempC), memUsedMb: num(gpu.memUsedMb), memTotalMb: num(gpu.memTotalMb), watts: num(gpu.watts), mhz: num(gpu.mhz),
+    })
+  }
+  if (live.extra !== null && typeof live.extra === 'object') {
+    extra = obj(live.extra)
+    extraAt = num(live.extraAt) ?? 0
+  }
+  sharedEvery = num(live.extraEvery) ?? 0
+  cpuHistory = list(live.cpuHistory).filter((one): one is number => num(one) !== undefined).slice(-HISTORY)
+  gpuHistory = list(live.gpuHistory).filter((one): one is number => num(one) !== undefined).slice(-HISTORY)
+  const used = obj(live.used)
+  sharedUsed = { today: num(used.today) ?? 0, week: num(used.week) ?? 0, month: num(used.month) ?? 0 }
+  const hot = obj(live.heat)
+  const left = num(hot.left)
+  heat = left !== undefined && typeof hot.action === 'string' ? { left, temp: num(hot.temp) ?? 0, action: hot.action } : null
+  await publish($)
+}
+
+async function shareStep($: EngineInterface) {
+  if (!isAwake || !isWindows) return
+  if (shareDir === '') {
+    // Nowhere to share: this chat reads for itself.
+    if (role !== 'leader') lead($)
+    return
+  }
+  const file = `${shareDir}/live.json`
+  const now = await $.clock.now()
+  try {
+    if (role === 'leader' && liveVersion !== undefined) {
+      const done = await $.fs.write(file, liveText(now), { ifVersion: liveVersion })
+      if (done.isSet) {
+        liveVersion = done.version
+        shareFails = 0
+        return
+      }
+    }
+    // Not ours, or changed under us: who holds it?
+    const stat = await $.fs.stat(file).catch(() => null)
+    const live = stat === null ? {} : await readJson($, file)
+    const at = num(live.at) ?? stat?.mtimeMs ?? 0
+    const isFresh = stat !== null && Math.abs(now - at) < LEASE_MS
+    if (isFresh && live.owner !== me) {
+      shareFails = 0
+      if (typeof live.owner !== 'string') return // caught half written: the next second has it whole
+      if (role === 'leader') await stepDown($, now)
+      await follow($, live)
+      return
+    }
+    const claim = await $.fs.write(file, liveText(now), { ifVersion: stat === null ? 0 : (stat.version ?? 0) })
+    if (claim.isSet) {
+      liveVersion = claim.version
+      shareFails = 0
+      if (role !== 'leader') lead($)
+    }
+  } catch {
+    // The folder cannot be used: after a few tries this chat reads for itself.
+    shareFails += 1
+    if (shareFails >= 5) {
+      shareDir = ''
+      if (role !== 'leader') lead($)
+    }
+  }
+}
+
+// The chat closes: the next one takes over at once instead of waiting for the lease.
+async function leaveShare($: EngineInterface) {
+  if (role !== 'leader') return
+  const now = await $.clock.now()
+  generation += 1
+  await flushUsage($, now)
+  if (shareDir !== '' && liveVersion !== undefined) {
+    await $.fs
+      .write(`${shareDir}/live.json`, JSON.stringify({ ...obj(JSON.parse(liveText(now))), owner: '', at: 1 }), { ifVersion: liveVersion })
+      .catch(() => undefined)
+  }
+  role = 'idle'
+  isAwake = false
+}
+
+// How often this chat wants the app lists, from its settings and where it draws.
+const wantedEvery = (prefs: Prefs): number => {
+  const f = prefs.features
+  if (f.npu_load === true || f.gpu_windows === true || f.top_disk === true || f.top_gpu === true || f.top_cpu === true || f.top_memory === true) return 2
+  return f.top_hover === true && hasHover ? 5 : 0
+}
+
+async function checkExtra($: EngineInterface, prefs: Prefs, now: number) {
+  const mine = wantedEvery(prefs)
+  if (role === 'follower') {
+    // The reading chat may not need the lists itself (a terminal has no hover): ask for them.
+    if (mine > 0 && sharedEvery === 0 && now - askedAt > 10_000) {
+      askedAt = now
+      await $.fs.write(`${shareDir}/want.json`, JSON.stringify({ at: now, every: mine })).catch(() => undefined)
+    } else if (mine > 0 && now - askedAt > 20_000) {
+      askedAt = now
+      await $.fs.write(`${shareDir}/want.json`, JSON.stringify({ at: now, every: mine })).catch(() => undefined)
+    }
+    return
+  }
+  if (role !== 'leader') return
+  let every = mine
+  if (every === 0 && shareDir !== '') {
+    const want = await readJson($, `${shareDir}/want.json`)
+    if (now - (num(want.at) ?? 0) < 45_000) every = num(want.every) === 2 ? 2 : 5
+  }
+  if (every !== extraEvery) {
+    extraEvery = every
+    extraRestAt = 0
+    isExtraRunning = false
+    if (every === 0) extra = null
+  }
+  if (every > 0 && !isExtraRunning && now >= extraRestAt) void runExtra($, generation).catch(() => undefined)
+}
 
 // ------------------------------------------------------- alerts and logs
 
@@ -1334,14 +1711,11 @@ async function beep($: EngineInterface, times: number) {
     .catch(() => undefined)
 }
 
-// One alert at the first temperature, then again at each further step (50,
-// 55, 60 ...), per sensor: never more than two beeps, never closer than 10
-// seconds apart, and no repeat while a sensor hovers just under a level.
+// The step each item stands at, kept while its reader is silent, so nothing beeps twice for one step.
 const alertLevel = new Map<string, number>()
 let lastAlertAt = 0
 let overheatSince = 0
 let overheatDeadline = 0
-let lastWarnLeft = -1
 let overheatHold = false
 
 // Stops a running overheat countdown and keeps the action off until the PC
@@ -1351,29 +1725,65 @@ function cancelOverheat(): boolean {
   overheatHold = true
   overheatSince = 0
   overheatDeadline = 0
+  heat = null
+  return wasActive
+}
+
+// The countdown as every open chat shows it: seconds left, the temperature and what will happen.
+let heat: { left: number; temp: number; action: string } | null = null
+let heatShownAt = 0
+const HEAT_MS = 60_000
+
+function showHeat($: EngineInterface, now: number) {
+  if (heat === null) {
+    if (heatShownAt !== 0) {
+      heatShownAt = 0
+      $.ui.toast(undefined, { place: 'bar', key: 'overheat' })
+    }
+    return
+  }
+  // On screen for the whole countdown: renewed every 10 seconds, before the last one leaves.
+  if (now - heatShownAt < 10_000) return
+  heatShownAt = now
+  $.ui.toast(`Overheat at ${Math.round(heat.temp)}°C: ${heat.action} in ${heat.left}s. Save your work, or stop it: /gauge overheat cancel`, {
+    place: 'bar',
+    key: 'overheat',
+    timeoutMs: 11_000,
+  })
+}
+
+// Cancels in the chat that reads the PC, whichever chat the person pressed it in.
+async function cancelEverywhere($: EngineInterface): Promise<boolean> {
+  const wasShown = heat !== null
+  const wasActive = cancelOverheat() || wasShown
+  if (shareDir !== '') {
+    await $.fs.write(`${shareDir}/cancel.json`, JSON.stringify({ at: await $.clock.now() })).catch(() => undefined)
+  }
   return wasActive
 }
 
 // What the alerts watch right now: CPU, GPU, GPU temperature, GPU memory, RAM and each disk.
-function alertReadings(now: number): Array<{ metric: string; name: string; value: number; unit: string }> {
-  const out: Array<{ metric: string; name: string; value: number; unit: string }> = []
+type Reading = { metric: string; id: string; name: string; value: number; unit: string }
+function alertReadings(now: number): Reading[] {
+  const out: Reading[] = []
   const pc = compose(now)
   if (pc === null) return out
-  if (pc.cpuLoad !== undefined) out.push({ metric: 'cpu', name: 'CPU', value: pc.cpuLoad, unit: '%' })
+  if (pc.cpuLoad !== undefined) out.push({ metric: 'cpu', id: '', name: 'CPU', value: pc.cpuLoad, unit: '%' })
   if (pc.ramUsedGb !== undefined && pc.ramTotalGb !== undefined && pc.ramTotalGb > 0) {
-    out.push({ metric: 'ram', name: 'RAM', value: (pc.ramUsedGb / pc.ramTotalGb) * 100, unit: '%' })
+    out.push({ metric: 'ram', id: '', name: 'RAM', value: (pc.ramUsedGb / pc.ramTotalGb) * 100, unit: '%' })
   }
   for (const disk of pc.disks) {
     if (disk.totalGb > 0) {
-      out.push({ metric: 'disk', name: `DISK ${disk.name}`, value: ((disk.totalGb - disk.freeGb) / disk.totalGb) * 100, unit: '%' })
+      out.push({ metric: 'disk', id: disk.name, name: `DISK ${disk.name}`, value: ((disk.totalGb - disk.freeGb) / disk.totalGb) * 100, unit: '%' })
     }
   }
   for (const gpu of pc.gpus) {
-    const tag = pc.gpus.length > 1 ? `GPU ${gpu.index}` : 'GPU'
-    out.push({ metric: 'gpu', name: tag, value: gpu.load, unit: '%' })
-    if (gpu.tempC !== undefined) out.push({ metric: 'gpu_temp', name: tag, value: gpu.tempC, unit: '°C' })
+    const tag = nvidia.size > 1 ? `GPU ${gpu.index}` : 'GPU'
+    const id = String(gpu.index)
+    out.push({ metric: 'gpu', id, name: tag, value: gpu.load, unit: '%' })
+    if (gpu.tempC !== undefined) out.push({ metric: 'gpu_temp', id, name: tag, value: gpu.tempC, unit: '°C' })
     if (gpu.memUsedMb !== undefined && gpu.memTotalMb !== undefined && gpu.memTotalMb > 0) {
-      out.push({ metric: 'gpu_mem', name: `${tag} MEM`, value: (gpu.memUsedMb / gpu.memTotalMb) * 100, unit: '%' })
+      out.push({ metric: 'gpu_mem', id, name: `${tag} MEM`, value: (gpu.memUsedMb / gpu.memTotalMb) * 100, unit: '%' })
     }
   }
   return out
@@ -1394,8 +1804,9 @@ function announceAlert(
   unit: string,
   step: AlertStep | undefined,
   plan: { isBeep: boolean; isPopup: boolean },
+  isLoud = true,
 ) {
-  if (plan.isBeep && step !== undefined) void beep($, step.beeps)
+  if (plan.isBeep && step !== undefined && isLoud) void beep($, step.beeps)
   if (plan.isPopup) {
     const shown = Math.round(value)
     $.ui.toast(unit === '°C' ? `${name} is ${shown}°C` : `${name} is at ${shown}%`)
@@ -1403,18 +1814,20 @@ function announceAlert(
 }
 
 // One alert when an item reaches a step, with that step's number of beeps, per item: never closer
-// than 10 seconds apart, and no repeat while an item hovers just under a step.
+// than 10 seconds apart, and no repeat while an item hovers just under a step. Every open chat
+// shows the pop-up; only the one that reads the PC beeps, so ten open chats still beep once.
 async function checkAlerts($: EngineInterface, prefs: Prefs, now: number) {
   if (prefs.features.temp_alert !== true && prefs.features.temp_beep !== true) {
     alertLevel.clear()
     return
   }
-  const seen = new Set<string>()
   for (const reading of alertReadings(now)) {
     const rule = prefs.alerts[reading.metric]
-    if (rule === undefined || !rule.on || rule.steps.length === 0) continue
-    const key = `${reading.metric}:${reading.name}`
-    seen.add(key)
+    const key = `${reading.metric}:${reading.id}`
+    if (rule === undefined || !rule.on || rule.steps.length === 0) {
+      alertLevel.delete(key)
+      continue
+    }
     const level = rule.steps.filter(step => reading.value >= step.at).length
     const last = alertLevel.get(key) ?? 0
     if (level > last) {
@@ -1427,66 +1840,83 @@ async function checkAlerts($: EngineInterface, prefs: Prefs, now: number) {
       if (now - lastAlertAt < 10_000) continue
       alertLevel.set(key, level)
       lastAlertAt = now
-      announceAlert($, reading.name, reading.value, reading.unit, step, plan)
+      announceAlert($, reading.name, reading.value, reading.unit, step, plan, role !== 'follower')
     } else if (level < last) {
       const edge = rule.steps[last - 1]?.at
       if (edge === undefined || reading.value < edge - 3) alertLevel.set(key, level)
     }
   }
-  for (const key of [...alertLevel.keys()]) if (!seen.has(key)) alertLevel.delete(key)
 }
 
 async function checkTemps($: EngineInterface, prefs: Prefs, now: number) {
-  const sensors: Array<[string, number]> = [...nvidia.values()]
+  const hottest = [...nvidia.values()]
     .filter(one => one.tempC !== undefined && now - one.at < STALE_MS)
-    .map(one => [nvidia.size > 1 ? `GPU ${one.index}` : 'GPU', one.tempC as number])
-  const hottest = sensors.reduce((top, one) => Math.max(top, one[1]), 0)
+    .reduce((top, one) => Math.max(top, one.tempC as number), 0)
 
   await checkAlerts($, prefs, now)
-  // Overheat protection: at the set temperature for 10 seconds, a 30 second
+  // The countdown runs in the chat that reads the PC; the others show it (follow() brings it).
+  if (role === 'follower') {
+    showHeat($, now)
+    return
+  }
+  // Overheat protection: at the set temperature for 10 seconds, a 60 second
   // warning, then sleep, hibernate or shut down; it cancels if the PC cools.
   if (prefs.overheatAction === 'off' || hottest === 0) {
     overheatSince = 0
     overheatDeadline = 0
     overheatHold = false
+    heat = null
+    showHeat($, now)
     return
+  }
+  if (overheatSince !== 0 && shareDir !== '') {
+    const at = num((await readJson($, `${shareDir}/cancel.json`)).at) ?? 0
+    if (at >= overheatSince && at !== cancelSeen) {
+      cancelSeen = at
+      cancelOverheat()
+    }
   }
   if (overheatHold) {
     if (hottest < prefs.overheatTemp - 3) overheatHold = false
     overheatSince = 0
     overheatDeadline = 0
+    heat = null
+    showHeat($, now)
     return
   }
   if (hottest >= prefs.overheatTemp) {
     if (overheatSince === 0) overheatSince = now
     if (overheatDeadline === 0 && now - overheatSince >= 10_000) {
-      overheatDeadline = now + 30_000
-      lastWarnLeft = -1
+      overheatDeadline = now + HEAT_MS
     }
     if (overheatDeadline !== 0) {
       const left = Math.max(0, Math.ceil((overheatDeadline - now) / 1000))
       if (left === 0) {
         overheatSince = 0
         overheatDeadline = 0
+        heat = null
         const argv =
           prefs.overheatAction === 'sleep'
-            ? ['rundll32.exe', 'powrprof.dll,SetSuspendState', '0,1,0']
+            ? [
+                'powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                "Add-Type -AssemblyName System.Windows.Forms;[void][System.Windows.Forms.Application]::SetSuspendState('Suspend',$false,$false)",
+              ]
             : prefs.overheatAction === 'hibernate'
               ? ['shutdown.exe', '/h']
               : ['shutdown.exe', '/s', '/t', '0']
         await $.process.run(argv, { timeoutMs: 10_000 }).catch(() => undefined)
-      } else if (lastWarnLeft === -1 || lastWarnLeft - left >= 10) {
-        lastWarnLeft = left
-        $.ui.toast(`Overheat at ${Math.round(hottest)}°C: ${prefs.overheatAction} in ${left}s. Stop it: /gauge overheat cancel`)
-      }
+      } else heat = { left, temp: hottest, action: prefs.overheatAction }
     }
   } else if (hottest < prefs.overheatTemp - 3) {
     if (overheatDeadline !== 0) $.ui.toast('The PC cooled down: overheat action cancelled')
     overheatSince = 0
     overheatDeadline = 0
+    heat = null
   }
+  showHeat($, now)
 }
 
+// The signal is the only percentage in the answer, whatever Windows' language calls it.
 // Wi-Fi name and signal, asked of Windows every few seconds, only when shown.
 async function pollWifi($: EngineInterface, prefs: Prefs, now: number) {
   if (prefs.features.wifi !== true) {
@@ -1497,7 +1927,7 @@ async function pollWifi($: EngineInterface, prefs: Prefs, now: number) {
   wifiAt = now
   const out = await $.process.run(['netsh', 'wlan', 'show', 'interfaces'], { timeoutMs: 4_000 })
   const ssid = /^\s*SSID\s*:\s*(.+)$/m.exec(out.stdout)?.[1]?.trim()
-  const signal = Number(/^\s*Signal\s*:\s*(\d+)/m.exec(out.stdout)?.[1])
+  const signal = Number(/:\s*(\d+)\s*%/.exec(out.stdout)?.[1])
   wifiNow = ssid !== undefined && Number.isFinite(signal) ? { ssid, signal } : null
 }
 async function checkLimits($: EngineInterface, prefs: Prefs) {
@@ -1523,7 +1953,7 @@ async function checkLimits($: EngineInterface, prefs: Prefs) {
 }
 
 async function writeLog($: EngineInterface, prefs: Prefs, pc: Pc | null, now: number) {
-  if (prefs.features.temp_log !== true || pc === null || now - lastLogAt < prefs.logSec * 1000) return
+  if (prefs.features.temp_log !== true || role === 'follower' || pc === null || now - lastLogAt < prefs.logSec * 1000) return
   lastLogAt = now
   const gpu = pc.gpus[0]
   logLines.push(
@@ -1607,8 +2037,16 @@ const loadWork = async ($: EngineInterface): Promise<void> => {
   // Only the same session gets its counts back (a mod reload); a new session starts clean.
   const session = await sessionStart($)
   if (session === undefined || saved.session !== session) return
-  if (saved.toolTotals !== undefined && typeof saved.toolTotals === 'object') toolTotals = saved.toolTotals
-  if (Array.isArray(saved.recentTurns)) recentTurns = saved.recentTurns.slice(0, 5)
+  toolTotals = Object.fromEntries(Object.entries(obj(saved.toolTotals)).filter((one): one is [string, number] => num(one[1]) !== undefined))
+  recentTurns = list(saved.recentTurns)
+    .flatMap(value => {
+      const one = obj(value)
+      const secs = num(one.secs)
+      return secs === undefined
+        ? []
+        : [{ secs, usd: num(one.usd) ?? null, tokens: num(one.tokens) ?? 0, model: typeof one.model === 'string' ? one.model : undefined, cache: num(one.cache) ?? null }]
+    })
+    .slice(0, 5)
 }
 let currentTurnId = ''
 let isContextWarned = false
@@ -1724,6 +2162,7 @@ async function fastTick($: EngineInterface) {
   busy.add('fast')
   try {
     const prefs = await read($, prefsAtom)
+    await shareStep($).catch(() => undefined)
     const now = await $.clock.now()
     const sampled = compose(now)
     if (sampled !== null) {
@@ -1737,32 +2176,21 @@ async function fastTick($: EngineInterface) {
   }
 }
 
-async function tick($: EngineInterface, mine: number) {
+async function tick($: EngineInterface) {
+  await syncPrefs($).catch(() => undefined)
   const prefs = await read($, prefsAtom)
   const now = await $.clock.now()
-  wantsExtra =
-    prefs.features.top_hover === true ||
-    prefs.features.npu_load === true ||
-    prefs.features.top_disk === true ||
-    prefs.features.top_gpu === true ||
-    prefs.features.top_cpu === true ||
-    prefs.features.top_memory === true ||
-    prefs.features.gpu_windows === true
-  if (wantsExtra && !isExtraRunning && mine === generation) void runExtra($, mine)
+  await checkExtra($, prefs, now).catch(() => undefined)
 
   await checkLimits($, prefs).catch(() => undefined)
   await pollAgents($, prefs, now).catch(() => undefined)
   await checkContext($, prefs).catch(() => undefined)
   await pollWifi($, prefs, now).catch(() => undefined)
 
-  if (usageDirty && now - lastSaved > 30_000) {
+  await loadDays($, now).catch(() => undefined)
+  if (now - lastSaved > 30_000) {
     lastSaved = now
-    usageDirty = false
-    const cutoff = now - 400 * 86_400_000
-    usage = Object.fromEntries(
-      Object.entries(usage).filter(([key]) => Date.parse(`${key}T00:00:00`) > cutoff),
-    )
-    await $.store.set('usage', usage).catch(() => undefined)
+    await flushUsage($, now)
   }
   await update($, tickAtom, n => n + 1)
 }
@@ -1778,12 +2206,18 @@ const HELP = [
   '/gauge compact | expand',
   '/gauge size small|normal|large',
   '/gauge theme ' + Object.keys(THEMES).join('|'),
-  '/gauge layout rows|classic|original|lines|bars   rows = icons and bars (default)',
+  '/gauge layout rows|classic|original|lines|bars|card   card = the whole dashboard (default)',
   '/gauge save | restore [start]  save this look, or go back to it (start = before you changed anything)',
   '/gauge undo | redo              take back or bring back the last settings change',
   '/gauge place above|below        put the strip above or below the message box',
-  '/gauge barstyle line|block|dots|pipes|solid|cells|bold|dotted   /gauge barwidth <4-20>',
+  '/gauge barstyle ' + Object.keys(BAR_STYLES).join('|') + '   /gauge barwidth <4-20>',
   '/gauge barempty dim|#rrggbb     /gauge barbold on|off     /gauge chipcolor ok|#rrggbb',
+  '/gauge barsmooth off|slim|medium|thick   /gauge barthick normal|thick|heavy   (drawn bars; text bar size)',
+  '/gauge surface ' + SURFACE_ORDER.join('|') + '   the background',
+  '/gauge colors pc|claude on|off  colors that follow load, temperature and limits',
+  '/gauge btnbold on|off          /gauge btnbox on|off   bold button text, boxes around buttons',
+  '/gauge pcbar <' + PC_BARS.join('|') + '> up|down|left|right   the PC bars of the Card',
+  '/gauge preset default          the first look, as it was built     /gauge preset card   the full dashboard',
   '/gauge preset clear             bold bars, visible empty part, colored Top apps',
   '/gauge icons on|off             /gauge iconset emoji|glyphs',
   '/gauge icon <key> <symbol>      change one icon: folder branch Context 5-hour Weekly work last today CPU GPU RAM cost',
@@ -1797,7 +2231,7 @@ const HELP = [
   '/gauge warn <n> | high <n>      bar colors for limits and loads',
   '/gauge temps <warn> <high>      hot levels in °C',
   '/gauge beepfrom <°C>            first beep temperature   /gauge beepstep <°C>   beep every N degrees',
-  '/gauge overheat off|sleep|hibernate|shutdown|cancel   /gauge overheattemp <°C>   (GPU temperature only)',
+  '/gauge overheat off|sleep|hibernate|shutdown|cancel   /gauge overheattemp <°C>   (GPU temperature only; 60 s warning)',
   '/gauge logsec <seconds>         /gauge testbeep',
   '/gauge on temp_beep | off temp_beep   beeps on or off;  temp_alert = the hot pop-up',
   '/gauge alert                    pop-up, beeps and steps for CPU, GPU, GPU TEMP, GPU MEM, RAM, DISK',
@@ -1816,13 +2250,17 @@ const HELP = [
 
 async function runCommand($: EngineInterface, args: string): Promise<string> {
   const prefs = await read($, prefsAtom)
-  const [word = '', first = '', second = ''] = args.trim().split(/\s+/)
+  const [typed = '', typedFirst = '', typedSecond = ''] = args.trim().split(/\s+/)
+  const word = typed.toLowerCase()
+  // Names of icons and labels keep their capitals; everything else reads the same in any case.
+  const first = word === 'icon' || word === 'name' ? typedFirst : typedFirst.toLowerCase()
+  const second = typedSecond.toLowerCase()
   const isRow = (id: string) => ROWS.some(row => row === id)
   const done = async (next: Prefs, text: string) => {
     await save($, next)
     return text
   }
-  const key = word.toLowerCase()
+  const key = word
   const ranges: Record<string, [number, number]> = {
     barwidth: [4, 20],
     beepfrom: [30, 95],
@@ -1848,6 +2286,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
     if (first === '' || second === '' || !Number.isFinite(a) || !Number.isFinite(b) || a < 20 || b < 20 || a > 120 || b > 120) {
       return 'Use: /gauge temps <warm 20-120> <very hot 20-120>'
     }
+    if (a > b) return 'The first number (warm) must not be above the second (very hot). Example: /gauge temps 60 85'
   }
   switch (key) {
     case 'settings':
@@ -1890,8 +2329,8 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
         : `Themes: ${Object.keys(THEMES).join(', ')}`
     case 'layout':
       return first === 'rows' || first === 'lines' || first === 'bars' || first === 'classic' || first === 'original' || first === 'card'
-        ? done({ ...prefs, layout: first }, `Layout: ${first}.`)
-        : 'Use: /gauge layout original|rows|classic|lines|bars   (rows: packed; classic: one line per item; lines: thin text)'
+        ? done({ ...prefs, layout: first, barSmooth: first === 'card' && prefs.layout !== 'card' && prefs.barSmooth === 'off' ? 'medium' : prefs.barSmooth }, `Layout: ${first}.`)
+        : 'Use: /gauge layout card|original|rows|classic|lines|bars   (card: the whole dashboard; rows: packed; classic: one line per item; lines: thin text)'
     case 'barstyle':
       return has(BAR_STYLES, first)
         ? done({ ...prefs, barStyle: first as Prefs['barStyle'] }, `Bar style: ${first}.`)
@@ -1996,8 +2435,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
       if (![250, 500, 1000].includes(ms)) {
         return 'Use: /gauge speed 250|500|1000   (milliseconds between updates)'
       }
-      speedMs = ms
-      void startSamplers($)
+      await setSpeed($, ms)
       return done({ ...prefs, speedMs: ms }, `Updates every ${ms} ms.`)
     }
     case 'units':
@@ -2030,7 +2468,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
     }
     case 'overheat':
       if (first === 'cancel') {
-        const wasActive = cancelOverheat()
+        const wasActive = await cancelEverywhere($)
         return wasActive
           ? 'Overheat action cancelled. It stays off until the PC has cooled down.'
           : 'Nothing was counting down. The action stays off until the PC has cooled down.'
@@ -2040,7 +2478,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
             { ...prefs, overheatAction: first },
             first === 'off'
               ? 'Overheat protection is off.'
-              : `At ${prefs.overheatTemp}°C for 10 s you get a 30 s warning, then ${first}. It cancels if the PC cools.`,
+              : `At ${prefs.overheatTemp}°C for 10 s you get a 60 s warning, then ${first}. It cancels if the PC cools.`,
           )
         : 'Use: /gauge overheat off|sleep|hibernate|shutdown'
     case 'overheattemp': {
@@ -2060,7 +2498,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
     case 'redo':
       return stepHistory($, 'redo')
     case 'alert': {
-      const parts = args.trim().split(/\s+/).slice(1)
+      const parts = args.trim().toLowerCase().split(/\s+/).slice(1)
       const usage = [
         'Use: /gauge alert                         list every item',
         '     /gauge alert <item> on|off           watch it or not',
@@ -2111,8 +2549,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
       return describeAlert(prefs, id) + '\n' + usage
     }
     case 'testbeep':
-      await beep($, 1)
-      await beep($, 2)
+      void beep($, 1).then(() => beep($, 2))
       return 'One beep, then two.'
     case 'beepstep': {
       const next = cleanPrefs({ ...prefs, beepStep: Number(first) })
@@ -2225,7 +2662,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
         )
       }
       const preset = has(PRESETS, first) ? PRESETS[first] : undefined
-      if (preset === undefined) return 'Use: /gauge preset default|clear|original|minimal|balanced|everything'
+      if (preset === undefined) return 'Use: /gauge preset default|card|clear|original|minimal|balanced|everything'
       const features =
         preset.features === 'all'
           ? Object.fromEntries(FEATURE_KEYS.map(key => [key, true]))
@@ -2281,10 +2718,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
       return `Turn it on with /gauge on temp_log. Files: ${dir ?? '(unavailable)'}\\sensors-YYYY-MM-DD.csv, one a day (newest 30,000 rows), every ${prefs.logSec} s (/gauge logsec <n>).`
     }
     case 'reset':
-      if (speedMs !== DEFAULT_PREFS.speedMs) {
-        speedMs = DEFAULT_PREFS.speedMs
-        void startSamplers($)
-      }
+      await setSpeed($, DEFAULT_PREFS.speedMs)
       return done(DEFAULT_PREFS, 'Back to the defaults.')
     default:
       return HELP
@@ -2297,12 +2731,11 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     for (const timer of timers.splice(0)) timer.cancel()
     core = null
+    coreAt = 0
     extra = null
     nvidia.clear()
     cpuHistory = []
     gpuHistory = []
-    lastTempLevel = 0
-    lastBeepStep = 0
 
     await $.command.register({
       name: 'gauge',
@@ -2312,13 +2745,27 @@ export const register: Register = on => {
     const stored = await $.store.get('prefs')
     const loaded = cleanPrefs(stored)
     await update($, prefsAtom, () => loaded)
+    savedText = JSON.stringify(loaded)
     speedMs = loaded.speedMs
-    usage = obj(await $.store.get('usage')) as Record<string, number>
+    usage = cleanUsage(await $.store.get('usage'))
+    usagePending = {}
     await loadDays($, await $.clock.now())
     await loadWork($)
+    const platform = (await $.session.info().catch(() => null))?.platform
+    isWindows = platform !== 'macos' && platform !== 'linux'
+    // The folder every chat of this person shares; without one, this chat reads for itself.
+    shareDir = (await $.process.hookEnv().catch(() => ({}) as Record<string, string>)).CLAUDE_PLUGIN_DATA ?? ''
+    me = `${await $.clock.now()}-${Math.random().toString(36).slice(2)}`
+    liveVersion = undefined
+    shareFails = 0
+    sharedUsed = null
+    role = 'idle'
+    isAwake = false
+    generation += 1
+    alertLevel.clear()
 
     timers.push(
-      $.clock.every(TICK_MS, () => tick($, generation)),
+      $.clock.every(TICK_MS, () => tick($)),
       $.clock.every(GIT_TICK_MS, () => refreshGit($)),
       $.clock.every(1_000, () => fastTick($)),
       $.clock.every(1_000, async () => {
@@ -2326,8 +2773,10 @@ export const register: Register = on => {
         if (turn.startedAt !== null) await update($, tickAtom, n => n + 1)
       }),
     )
-    void startSamplers($)
-    void tick($, generation)
+    hasHover = e.surface === 'desktop'
+    // With a person at the prompt the readings start now; else when the strip is first drawn.
+    if (e.isInteractive) void wake($)
+    void tick($)
     void refreshGit($)
 
     return next(e)
@@ -2337,28 +2786,56 @@ export const register: Register = on => {
     text: await runCommand($, e.args),
   }))
 
+  // The work timer runs with the model's turn: a command like /gauge or /cost starts none, and a
+  // prompt typed while Claude works joins the running turn without resetting it.
+  let isCommandWaiting = false
   on('prompt.submit', async ($, e, next) => {
+    if (e.command !== undefined) isCommandWaiting = true
+    else if (e.isMeta !== true) {
+      isCommandWaiting = false
+      await update($, turnAtom, turn => ({ ...turn, prompts: turn.prompts + 1 })).catch(() => undefined)
+    }
+    return next(e)
+  })
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
+    currentTurnId = e.turnId
     const now = await $.clock.now()
     const spent = (await $.session.usage().catch(() => null))?.cost?.usd ?? null
+    const added = isCommandWaiting ? 1 : 0
+    isCommandWaiting = false
+    failedTools = 0
+    failedName = ''
     await update($, turnAtom, turn => ({
       ...turn,
-      prompts: turn.prompts + 1,
+      prompts: turn.prompts + added,
       startedAt: now,
       tool: '',
       toolCount: 0,
       costAtStart: spent,
     })).catch(() => undefined)
-    failedTools = 0
-    failedName = ''
     return next(e)
   })
 
-  on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) currentTurnId = e.turnId
+  // /clear starts a new conversation in the same program: its counts start over too.
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear') {
+      toolTotals = {}
+      recentTurns = []
+      failedTools = 0
+      failedName = ''
+      previousCache = null
+      isContextWarned = false
+      isBudgetWarned = false
+      await update($, turnAtom, () => EMPTY_TURN).catch(() => undefined)
+    } else if (e.reason !== 'resume') await leaveShare($).catch(() => undefined)
     return next(e)
   })
 
   on('tool.call', async ($, e, next) => {
+    // A helper agent's tools are not this turn's own.
+    if (e.agentId !== undefined) return next(e)
     const name = String(e.tool)
     toolTotals = { ...toolTotals, [name]: (toolTotals[name] ?? 0) + 1 }
     void saveWork($)
@@ -2526,12 +3003,12 @@ export const register: Register = on => {
                   <Box width={10}>
                     <Text>{PC_BAR_NAMES[id] ?? id}</Text>
                   </Box>
-                  <Button key={`pcup-${id}`} label="▲" onPress={() => setPref($, { pcLayout: movePcBar(prefs.pcLayout, id, 'up') })} />
-                  <Button key={`pcdown-${id}`} label="▼" onPress={() => setPref($, { pcLayout: movePcBar(prefs.pcLayout, id, 'down') })} />
+                  <Button key={`pcup-${id}`} label="▲" onPress={() => { void runCommand($, `pcbar ${id} up`) }} />
+                  <Button key={`pcdown-${id}`} label="▼" onPress={() => { void runCommand($, `pcbar ${id} down`) }} />
                   <Button
                     key={`pcflip-${id}`}
                     label={side === 'left' ? 'to right ▶' : '◀ to left'}
-                    onPress={() => setPref($, { pcLayout: movePcBar(prefs.pcLayout, id, side === 'left' ? 'right' : 'left') })}
+                    onPress={() => { void runCommand($, `pcbar ${id} ${side === 'left' ? 'right' : 'left'}`) }}
                   />
                 </Box>
               ))}
@@ -2597,11 +3074,10 @@ export const register: Register = on => {
           <Button
             key="layout"
             label={`Layout: ${prefs.layout}`}
-            onPress={() =>
-              setPref($, {
-                layout: prefs.layout === 'rows' ? 'classic' : prefs.layout === 'classic' ? 'original' : prefs.layout === 'original' ? 'lines' : prefs.layout === 'lines' ? 'bars' : prefs.layout === 'bars' ? 'card' : 'rows',
-              })
-            }
+            onPress={() => {
+              const next = prefs.layout === 'rows' ? 'classic' : prefs.layout === 'classic' ? 'original' : prefs.layout === 'original' ? 'lines' : prefs.layout === 'lines' ? 'bars' : prefs.layout === 'bars' ? 'card' : 'rows'
+              void runCommand($, `layout ${next}`)
+            }}
           />
           <Button
             key="icons"
@@ -2740,12 +3216,12 @@ export const register: Register = on => {
               <Button
                 key={`${key}-minus`}
                 label={`−${amount}`}
-                onPress={() => setPref($, { [key]: Math.max(low, prefs[key] - amount) })}
+                onPress={() => stepTemp($, key, -amount, low, high)}
               />
               <Button
                 key={`${key}-plus`}
                 label={`+${amount}`}
-                onPress={() => setPref($, { [key]: Math.min(high, prefs[key] + amount) })}
+                onPress={() => stepTemp($, key, amount, low, high)}
               />
             </Box>
           ))}
@@ -2771,7 +3247,7 @@ export const register: Register = on => {
               key="overheat-cancel"
               label="Cancel the overheat action"
               onPress={() => {
-                cancelOverheat()
+                void cancelEverywhere($)
                 $.ui.toast('Overheat action cancelled until the PC cools down')
               }}
             />
@@ -2806,11 +3282,7 @@ export const register: Register = on => {
                       key={`al-add-${id}`}
                       label="Add a step"
                       onPress={() =>
-                        editAlert($, id, r => {
-                          const top = r.steps[r.steps.length - 1]
-                          const at = Math.min(120, (top?.at ?? 45) + 5)
-                          return { ...r, steps: [...r.steps, { at, beeps: Math.min(MAX_BEEPS, (top?.beeps ?? 0) + 1) }] }
-                        })
+                        editAlert($, id, r => ({ ...r, steps: addStep(r.steps) }))
                       }
                     />
                   )}
@@ -2821,12 +3293,12 @@ export const register: Register = on => {
                     <Button
                       key={`al-at-minus-${id}-${index}`}
                       label="−5"
-                      onPress={() => editAlert($, id, r => ({ ...r, steps: r.steps.map((one, at) => (at === index ? { ...one, at: Math.max(1, one.at - 5) } : one)) }))}
+                      onPress={() => editAlert($, id, r => ({ ...r, steps: shiftStep(r.steps, index, -1) }))}
                     />
                     <Button
                       key={`al-at-plus-${id}-${index}`}
                       label="+5"
-                      onPress={() => editAlert($, id, r => ({ ...r, steps: r.steps.map((one, at) => (at === index ? { ...one, at: Math.min(120, one.at + 5) } : one)) }))}
+                      onPress={() => editAlert($, id, r => ({ ...r, steps: shiftStep(r.steps, index, 1) }))}
                     />
                     <Button
                       key={`al-b-minus-${id}-${index}`}
@@ -3015,6 +3487,14 @@ export const register: Register = on => {
       return next(e)
     }
     if ('hasSurvey' in e.props && e.props.hasSurvey === true) return next(e)
+    const isFirstHover = e.surface === 'desktop' && !hasHover
+    if (isFirstHover) hasHover = true
+    // The hover list starts with the first drawing, not at the next round of checks.
+    void wake($)
+      .then(async () => {
+        if (isFirstHover) await checkExtra($, await read($, prefsAtom), await $.clock.now())
+      })
+      .catch(() => undefined)
     // The line below the message box holds ONE row, so there the strip is one short line
     // with its buttons, and Expand opens the whole strip in a panel. The panel (and the
     // box above the message box) show the full strip.
@@ -3215,7 +3695,7 @@ export const register: Register = on => {
     const isThin = prefs.layout === 'lines'
     const isCard = prefs.layout === 'card'
     const isRows = prefs.layout === 'rows' || prefs.layout === 'classic' || isCard
-    const smoothMode: typeof prefs.barSmooth = prefs.barSmooth !== 'off' ? prefs.barSmooth : isCard ? 'medium' : 'off'
+    const smoothMode = prefs.barSmooth
     const isOriginal = prefs.layout === 'original'
     // Every disk ("Disk C:", "Disk D:") shares the Disk icon unless one has its own.
     const ico = (key: string) => {
@@ -3270,7 +3750,7 @@ export const register: Register = on => {
       const slots: Record<string, Array<ReturnType<typeof bar>>> = {}
       const lead: Seg[] = []
       if (pc === null || now - pc.at > STALE_MS) {
-        return { bars, right, lead, segs: [{ key: 'start', text: 'PC gauges starting...' }] }
+        return { bars, right, lead, segs: [{ key: 'start', text: isWindows ? 'PC gauges starting...' : 'PC gauges work on Windows only' }] }
       }
       const gpu = pc.gpus[0]
       // A thin strip draws each gauge as a colored word; the wide one as a bar.
@@ -3773,7 +4253,6 @@ export const register: Register = on => {
                 session {span(now - usageNow.startedAt)} · {turn.prompts} prompts{cost}
               </Text>
               {extraBtns}{detailsBtn}{view}{gear}
-              {view}
             </Box>
           )
         }
@@ -3808,6 +4287,8 @@ export const register: Register = on => {
               Last turn {seconds(turn.lastSeconds * 1000)}
             </Text>
           )
+        case 'today':
+          return todayLine()
         case 'pc':
           return pcRow()
         default:
@@ -3842,7 +4323,7 @@ export const register: Register = on => {
         if (f.work_recent === true && recentTurns.length > 0) {
           rows.push(
             <Text key="recent" size={sz} dimColor wrap="truncate-end">
-              {ico('recent')}Recent: {recentTurns.slice(-4).map(one => `${one.secs}s${one.model !== undefined && one.model !== '' ? ` ${modelLabel(prefs, one.model).replace(/^claude-/, '')}` : ''}${one.cache !== undefined && one.cache !== null ? ` ${pct(one.cache)}` : ''}${one.usd !== null ? ` $${one.usd.toFixed(2)}` : ''}`).join(' · ')}
+              {ico('recent')}Recent: {recentTurns.slice(0, 4).map(one => `${one.secs}s${one.model !== undefined && one.model !== '' ? ` ${modelLabel(prefs, one.model).replace(/^claude-/, '')}` : ''}${one.cache !== undefined && one.cache !== null ? ` ${pct(one.cache)}` : ''}${one.usd !== null ? ` $${one.usd.toFixed(2)}` : ''}`).join(' · ')}
             </Text>,
           )
         }
@@ -4032,6 +4513,8 @@ export const register: Register = on => {
       return (
         <Box key="gauge-rows" flexDirection="column">
           {blocks.map(block => (block === 'usage' ? usageBox : block))}
+          {agentLines()}
+          {workExtras()}
         </Box>
       )
     }
@@ -4072,9 +4555,13 @@ export const register: Register = on => {
         }
       }
       return (
-        <Box key="gauge-thin" gap={2} flexWrap="wrap">
-          {words(flow)}
-          {extraBtns}{detailsBtn}{view}{gear}
+        <Box key="gauge-thin-all" flexDirection="column">
+          <Box key="gauge-thin" gap={2} flexWrap="wrap">
+            {words(flow)}
+            {extraBtns}{detailsBtn}{view}{gear}
+          </Box>
+          {agentLines()}
+          {workExtras()}
         </Box>
       )
     }
@@ -4082,6 +4569,8 @@ export const register: Register = on => {
     return (
       <Box key="husnexa-claude-pc-gauge" flexDirection="column">
         {shown.map(id => rowFor(id))}
+        {agentLines()}
+        {workExtras()}
       </Box>
     )
     }
