@@ -56,6 +56,8 @@ Nothing leaves your PC. The mod makes no web requests. Kept in Claude Code's own
 
 Questions, problems or ideas: email **[support@husnexa.pk](mailto:support@husnexa.pk)** or [open an issue](https://github.com/Husnexa/claude-pc-gauge/issues).
 
+Website: **[husnexa.pk/apps/claude-pc-gauge](https://husnexa.pk/apps/claude-pc-gauge/)**
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
