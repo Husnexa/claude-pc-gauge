@@ -52,6 +52,14 @@ It reads Windows performance counters and `nvidia-smi` as a normal user, with no
 
 Nothing leaves your PC. The mod makes no web requests. Kept in Claude Code's own plugin folder as plain text: your settings and saved look, daily totals (turns, tokens, estimated cost, network data), the counts of tools used and recent turns, the latest PC readings (including the names of the busiest apps) that open chats share, and the sensor log if you turn it on. Prompts and answers are never stored.
 
+## Alerts (pop-up and beeps)
+
+CPU, GPU, GPU TEMP, GPU MEM, RAM and DISK each have their own alert. For each one you can switch the watch, the pop-up and the beeps on or off, and set your own steps: when it reaches 50 beep once, at 55 twice, at 60 three times, up to 100 (0 beeps = pop-up only; up to 12 steps, 1 to 5 beeps each). Use the Alerts section in Settings or the command: `/gauge alert cpu steps 50:1 55:2 60:3`, `/gauge alert temp beep off`, `/gauge alert popup off` (all items). To hear your steps without waiting: `/gauge alert cpu try 57`.
+
+## Updates
+
+Update by hand with `/plugin marketplace update husnexa-claude-pc-gauge`, then restart. To get updates by themselves, open `/plugin`, go to Marketplaces, pick husnexa-claude-pc-gauge and turn on auto-update (it is off by default for marketplaces that are not Anthropic's). A saved look is never changed by an update.
+
 ## Support
 
 Questions, problems or ideas: email **[support@husnexa.pk](mailto:support@husnexa.pk)** or [open an issue](https://github.com/Husnexa/claude-pc-gauge/issues).
@@ -61,11 +69,3 @@ Website: **[husnexa.pk/apps/claude-pc-gauge](https://husnexa.pk/apps/claude-pc-g
 ## License
 
 MIT, see [LICENSE](LICENSE).
-
-## Alerts (pop-up and beeps)
-
-CPU, GPU, GPU TEMP, GPU MEM, RAM and DISK each have their own alert. For each one you can switch the watch, the pop-up and the beeps on or off, and set your own steps: when it reaches 50 beep once, at 55 twice, at 60 three times, up to 100 (0 beeps = pop-up only; up to 12 steps, 1 to 5 beeps each). Use the Alerts section in Settings or the command: `/gauge alert cpu steps 50:1 55:2 60:3`, `/gauge alert temp beep off`, `/gauge alert popup off` (all items). To hear your steps without waiting: `/gauge alert cpu try 57`.
-
-## Updates
-
-Update by hand with `/plugin marketplace update husnexa-claude-pc-gauge`, then restart. To get updates by themselves, open `/plugin`, go to Marketplaces, pick husnexa-claude-pc-gauge and turn on auto-update (it is off by default for marketplaces that are not Anthropic's). A saved look is never changed by an update.
